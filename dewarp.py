@@ -115,6 +115,12 @@ class DewarpGUI:
         self.dragging_point = None
         self.drag_start = None
 
+        # Midpoints for curved/wrinkled document dewarping
+        # Each midpoint splits the quadrilateral for piecewise transform
+        # Format: [(top_midpoint, bottom_midpoint), ...] where each is (x, y)
+        self.horizontal_midpoints = []
+        self.dragging_midpoint = None  # ("horizontal", index, "top"|"bottom") when dragging
+
         # Scale calibration
         self.scale_calibrator = ScaleCalibrator()
         self.dragging_scale_point = None  # Index of scale point being dragged
@@ -1396,23 +1402,106 @@ class DewarpGUI:
             # If we have 4 points, reorder them to form a proper quadrilateral
             if len(self.points) == 4:
                 ordered_rect = self.order_points(self.points)
-                points_to_draw = ordered_rect
-            else:
-                points_to_draw = self.points
+                tl, tr, br, bl = ordered_rect
 
-            for i in range(len(points_to_draw)):
-                if i < len(points_to_draw) - 1 or len(points_to_draw) == 4:
-                    next_i = (i + 1) % len(points_to_draw)
-                    pt1_x, pt1_y = self.left_canvas.image_to_canvas_coords(
-                        points_to_draw[i][0], points_to_draw[i][1])
-                    pt2_x, pt2_y = self.left_canvas.image_to_canvas_coords(
-                        points_to_draw[next_i][0], points_to_draw[next_i][1])
+                # If we have midpoints, draw segmented edges instead of straight lines
+                if self.horizontal_midpoints:
+                    # Sort midpoints by t-value (left to right)
+                    def get_t_value(midpoint):
+                        top_mid = midpoint[0]
+                        top_vec = (tr[0] - tl[0], tr[1] - tl[1])
+                        point_vec = (top_mid[0] - tl[0], top_mid[1] - tl[1])
+                        dot_product = point_vec[0] * top_vec[0] + point_vec[1] * top_vec[1]
+                        vec_length_sq = top_vec[0] * top_vec[0] + top_vec[1] * top_vec[1]
+                        return dot_product / vec_length_sq if vec_length_sq > 0 else 0
 
-                    # Draw line (OpenCV automatically clips to image bounds)
+                    sorted_midpoints = sorted(self.horizontal_midpoints, key=get_t_value)
+
+                    # Build list of points along top edge: tl -> midpoints -> tr
+                    top_points = [tl] + [mp[0] for mp in sorted_midpoints] + [tr]
+                    # Build list of points along bottom edge: bl -> midpoints -> br
+                    bottom_points = [bl] + [mp[1] for mp in sorted_midpoints] + [br]
+
+                    # Draw top edge segments (green)
+                    for i in range(len(top_points) - 1):
+                        pt1_x, pt1_y = self.left_canvas.image_to_canvas_coords(
+                            top_points[i][0], top_points[i][1])
+                        pt2_x, pt2_y = self.left_canvas.image_to_canvas_coords(
+                            top_points[i + 1][0], top_points[i + 1][1])
+                        cv3.line(canvas_image, int(pt1_x), int(pt1_y),
+                                int(pt2_x), int(pt2_y), color=(0, 255, 0), t=2)
+
+                    # Draw bottom edge segments (green)
+                    for i in range(len(bottom_points) - 1):
+                        pt1_x, pt1_y = self.left_canvas.image_to_canvas_coords(
+                            bottom_points[i][0], bottom_points[i][1])
+                        pt2_x, pt2_y = self.left_canvas.image_to_canvas_coords(
+                            bottom_points[i + 1][0], bottom_points[i + 1][1])
+                        cv3.line(canvas_image, int(pt1_x), int(pt1_y),
+                                int(pt2_x), int(pt2_y), color=(0, 255, 0), t=2)
+
+                    # Draw left edge (tl -> bl)
+                    pt1_x, pt1_y = self.left_canvas.image_to_canvas_coords(tl[0], tl[1])
+                    pt2_x, pt2_y = self.left_canvas.image_to_canvas_coords(bl[0], bl[1])
                     cv3.line(canvas_image, int(pt1_x), int(pt1_y),
                             int(pt2_x), int(pt2_y), color=(0, 255, 0), t=2)
 
-            # Draw points on top
+                    # Draw right edge (tr -> br)
+                    pt1_x, pt1_y = self.left_canvas.image_to_canvas_coords(tr[0], tr[1])
+                    pt2_x, pt2_y = self.left_canvas.image_to_canvas_coords(br[0], br[1])
+                    cv3.line(canvas_image, int(pt1_x), int(pt1_y),
+                            int(pt2_x), int(pt2_y), color=(0, 255, 0), t=2)
+
+                    # Draw vertical divider lines at each midpoint (dashed cyan)
+                    for top_mid, bottom_mid in sorted_midpoints:
+                        tx, ty = self.left_canvas.image_to_canvas_coords(top_mid[0], top_mid[1])
+                        bx, by = self.left_canvas.image_to_canvas_coords(bottom_mid[0], bottom_mid[1])
+                        tx, ty, bx, by = int(tx), int(ty), int(bx), int(by)
+
+                        # Draw dashed line
+                        num_dashes = 15
+                        for j in range(num_dashes):
+                            if j % 2 == 0:
+                                t1 = j / num_dashes
+                                t2 = (j + 1) / num_dashes
+                                x1 = int(tx + t1 * (bx - tx))
+                                y1 = int(ty + t1 * (by - ty))
+                                x2 = int(tx + t2 * (bx - tx))
+                                y2 = int(ty + t2 * (by - ty))
+                                cv3.line(canvas_image, x1, y1, x2, y2, color=(0, 255, 255), t=2)
+
+                        # Draw midpoint markers
+                        if -20 <= tx < self.left_canvas.canvas_width + 20 and \
+                           -20 <= ty < self.left_canvas.canvas_height + 20:
+                            cv3.circle(canvas_image, tx, ty, 5, color=(0, 0, 255), t=1)
+                            cv3.circle(canvas_image, tx, ty, 3, color=(255, 0, 0), fill=True)
+
+                        if -20 <= bx < self.left_canvas.canvas_width + 20 and \
+                           -20 <= by < self.left_canvas.canvas_height + 20:
+                            cv3.circle(canvas_image, bx, by, 5, color=(0, 0, 255), t=1)
+                            cv3.circle(canvas_image, bx, by, 3, color=(255, 0, 0), fill=True)
+                else:
+                    # No midpoints - draw simple quadrilateral
+                    points_to_draw = ordered_rect
+                    for i in range(4):
+                        next_i = (i + 1) % 4
+                        pt1_x, pt1_y = self.left_canvas.image_to_canvas_coords(
+                            points_to_draw[i][0], points_to_draw[i][1])
+                        pt2_x, pt2_y = self.left_canvas.image_to_canvas_coords(
+                            points_to_draw[next_i][0], points_to_draw[next_i][1])
+                        cv3.line(canvas_image, int(pt1_x), int(pt1_y),
+                                int(pt2_x), int(pt2_y), color=(0, 255, 0), t=2)
+            else:
+                # Less than 4 points - draw lines between consecutive points
+                for i in range(len(self.points) - 1):
+                    pt1_x, pt1_y = self.left_canvas.image_to_canvas_coords(
+                        self.points[i][0], self.points[i][1])
+                    pt2_x, pt2_y = self.left_canvas.image_to_canvas_coords(
+                        self.points[i + 1][0], self.points[i + 1][1])
+                    cv3.line(canvas_image, int(pt1_x), int(pt1_y),
+                            int(pt2_x), int(pt2_y), color=(0, 255, 0), t=2)
+
+            # Draw corner points on top
             for i, pt in enumerate(self.points):
                 pt_x, pt_y = self.left_canvas.image_to_canvas_coords(pt[0], pt[1])
                 pt_x, pt_y = int(pt_x), int(pt_y)
@@ -1461,23 +1550,103 @@ class DewarpGUI:
             # If we have 4 points, reorder them to form a proper quadrilateral
             if len(self.points) == 4:
                 ordered_rect = self.order_points(self.points)
-                points_to_draw = ordered_rect
-            else:
-                points_to_draw = self.points
+                tl, tr, br, bl = ordered_rect
 
-            for i in range(len(points_to_draw)):
-                if i < len(points_to_draw) - 1 or len(points_to_draw) == 4:
-                    next_i = (i + 1) % len(points_to_draw)
-                    pt1_x, pt1_y = self.tab_left_canvas.image_to_canvas_coords(
-                        points_to_draw[i][0], points_to_draw[i][1])
-                    pt2_x, pt2_y = self.tab_left_canvas.image_to_canvas_coords(
-                        points_to_draw[next_i][0], points_to_draw[next_i][1])
+                # If we have midpoints, draw segmented edges instead of straight lines
+                if self.horizontal_midpoints:
+                    # Sort midpoints by t-value (left to right)
+                    def get_t_value(midpoint):
+                        top_mid = midpoint[0]
+                        top_vec = (tr[0] - tl[0], tr[1] - tl[1])
+                        point_vec = (top_mid[0] - tl[0], top_mid[1] - tl[1])
+                        dot_product = point_vec[0] * top_vec[0] + point_vec[1] * top_vec[1]
+                        vec_length_sq = top_vec[0] * top_vec[0] + top_vec[1] * top_vec[1]
+                        return dot_product / vec_length_sq if vec_length_sq > 0 else 0
 
-                    # Draw line
+                    sorted_midpoints = sorted(self.horizontal_midpoints, key=get_t_value)
+
+                    # Build list of points along edges
+                    top_points = [tl] + [mp[0] for mp in sorted_midpoints] + [tr]
+                    bottom_points = [bl] + [mp[1] for mp in sorted_midpoints] + [br]
+
+                    # Draw top/bottom edge segments
+                    for i in range(len(top_points) - 1):
+                        pt1_x, pt1_y = self.tab_left_canvas.image_to_canvas_coords(
+                            top_points[i][0], top_points[i][1])
+                        pt2_x, pt2_y = self.tab_left_canvas.image_to_canvas_coords(
+                            top_points[i + 1][0], top_points[i + 1][1])
+                        cv3.line(canvas_image, int(pt1_x), int(pt1_y),
+                                int(pt2_x), int(pt2_y), color=(0, 255, 0), t=2)
+
+                    for i in range(len(bottom_points) - 1):
+                        pt1_x, pt1_y = self.tab_left_canvas.image_to_canvas_coords(
+                            bottom_points[i][0], bottom_points[i][1])
+                        pt2_x, pt2_y = self.tab_left_canvas.image_to_canvas_coords(
+                            bottom_points[i + 1][0], bottom_points[i + 1][1])
+                        cv3.line(canvas_image, int(pt1_x), int(pt1_y),
+                                int(pt2_x), int(pt2_y), color=(0, 255, 0), t=2)
+
+                    # Draw left/right edges
+                    pt1_x, pt1_y = self.tab_left_canvas.image_to_canvas_coords(tl[0], tl[1])
+                    pt2_x, pt2_y = self.tab_left_canvas.image_to_canvas_coords(bl[0], bl[1])
                     cv3.line(canvas_image, int(pt1_x), int(pt1_y),
                             int(pt2_x), int(pt2_y), color=(0, 255, 0), t=2)
 
-            # Draw points on top
+                    pt1_x, pt1_y = self.tab_left_canvas.image_to_canvas_coords(tr[0], tr[1])
+                    pt2_x, pt2_y = self.tab_left_canvas.image_to_canvas_coords(br[0], br[1])
+                    cv3.line(canvas_image, int(pt1_x), int(pt1_y),
+                            int(pt2_x), int(pt2_y), color=(0, 255, 0), t=2)
+
+                    # Draw vertical dividers and midpoint markers
+                    for top_mid, bottom_mid in sorted_midpoints:
+                        tx, ty = self.tab_left_canvas.image_to_canvas_coords(top_mid[0], top_mid[1])
+                        bx, by = self.tab_left_canvas.image_to_canvas_coords(bottom_mid[0], bottom_mid[1])
+                        tx, ty, bx, by = int(tx), int(ty), int(bx), int(by)
+
+                        # Draw dashed line
+                        num_dashes = 15
+                        for j in range(num_dashes):
+                            if j % 2 == 0:
+                                t1 = j / num_dashes
+                                t2 = (j + 1) / num_dashes
+                                x1 = int(tx + t1 * (bx - tx))
+                                y1 = int(ty + t1 * (by - ty))
+                                x2 = int(tx + t2 * (bx - tx))
+                                y2 = int(ty + t2 * (by - ty))
+                                cv3.line(canvas_image, x1, y1, x2, y2, color=(0, 255, 255), t=2)
+
+                        # Draw midpoint markers
+                        if -20 <= tx < self.tab_left_canvas.canvas_width + 20 and \
+                           -20 <= ty < self.tab_left_canvas.canvas_height + 20:
+                            cv3.circle(canvas_image, tx, ty, 5, color=(0, 0, 255), t=1)
+                            cv3.circle(canvas_image, tx, ty, 3, color=(255, 0, 0), fill=True)
+
+                        if -20 <= bx < self.tab_left_canvas.canvas_width + 20 and \
+                           -20 <= by < self.tab_left_canvas.canvas_height + 20:
+                            cv3.circle(canvas_image, bx, by, 5, color=(0, 0, 255), t=1)
+                            cv3.circle(canvas_image, bx, by, 3, color=(255, 0, 0), fill=True)
+                else:
+                    # No midpoints - draw simple quadrilateral
+                    points_to_draw = ordered_rect
+                    for i in range(4):
+                        next_i = (i + 1) % 4
+                        pt1_x, pt1_y = self.tab_left_canvas.image_to_canvas_coords(
+                            points_to_draw[i][0], points_to_draw[i][1])
+                        pt2_x, pt2_y = self.tab_left_canvas.image_to_canvas_coords(
+                            points_to_draw[next_i][0], points_to_draw[next_i][1])
+                        cv3.line(canvas_image, int(pt1_x), int(pt1_y),
+                                int(pt2_x), int(pt2_y), color=(0, 255, 0), t=2)
+            else:
+                # Less than 4 points - draw lines between consecutive points
+                for i in range(len(self.points) - 1):
+                    pt1_x, pt1_y = self.tab_left_canvas.image_to_canvas_coords(
+                        self.points[i][0], self.points[i][1])
+                    pt2_x, pt2_y = self.tab_left_canvas.image_to_canvas_coords(
+                        self.points[i + 1][0], self.points[i + 1][1])
+                    cv3.line(canvas_image, int(pt1_x), int(pt1_y),
+                            int(pt2_x), int(pt2_y), color=(0, 255, 0), t=2)
+
+            # Draw corner points on top
             for i, pt in enumerate(self.points):
                 pt_x, pt_y = self.tab_left_canvas.image_to_canvas_coords(pt[0], pt[1])
                 pt_x, pt_y = int(pt_x), int(pt_y)
@@ -1594,16 +1763,16 @@ class DewarpGUI:
                     self.root.after(10, self.finish_scale_calibration)
             return
 
-        # Check if clicking on existing point
+        # Check if clicking on existing corner point
         point_idx = self.get_point_at_position(event.x, event.y)
 
         if point_idx is not None:
-            # Start dragging this point
+            # Start dragging this corner point
             self.dragging_point = point_idx
             self.drag_start = (event.x, event.y)
             canvas_widget.config(cursor="hand2")
         elif len(self.points) < 4:
-            # Add new point - convert canvas coordinates to image coordinates
+            # Add new corner point - convert canvas coordinates to image coordinates
             x, y = canvas_helper.canvas_to_image_coords(event.x, event.y)
 
             # Allow points beyond image boundaries (no clamping)
@@ -1625,8 +1794,30 @@ class DewarpGUI:
             else:
                 labels = ["top-left", "top-right", "bottom-right", "bottom-left"]
                 self.status_label.config(text=f"Point {len(self.points)}/4 added. Suggest: {labels[len(self.points)]}")
+        elif len(self.points) == 4:
+            # All 4 corner points placed - check for midpoint interactions
+            x, y = canvas_helper.canvas_to_image_coords(event.x, event.y)
+
+            # Check if clicking on existing midpoint
+            midpoint_info = self.get_midpoint_at_position(x, y)
+            if midpoint_info:
+                # Start dragging this midpoint
+                self.dragging_midpoint = midpoint_info
+                self.drag_start = (event.x, event.y)
+                canvas_widget.config(cursor="hand2")
+            else:
+                # Check if clicking on an edge to add midpoint
+                edge_info = self.get_edge_at_position(x, y)
+                if edge_info and edge_info[0] in ["top", "bottom"]:
+                    edge_name, t = edge_info
+                    self.add_horizontal_midpoint(t)
+                    self.status_label.config(text="Midpoint added. Drag to adjust curve.")
+                else:
+                    # Start panning
+                    canvas_helper.start_pan(event.x, event.y)
+                    canvas_widget.config(cursor="fleur")
         else:
-            # All 4 points already placed, start panning
+            # Shouldn't happen, but start panning as fallback
             canvas_helper.start_pan(event.x, event.y)
             canvas_widget.config(cursor="fleur")
 
@@ -1638,11 +1829,26 @@ class DewarpGUI:
         canvas_helper = self.left_canvas if self.layout_mode == "side-by-side" else self.tab_left_canvas
 
         if self.dragging_point is not None:
-            # Update point position - convert canvas coordinates to image coordinates
+            # Update corner point position - convert canvas coordinates to image coordinates
             x, y = canvas_helper.canvas_to_image_coords(event.x, event.y)
 
             # Allow points beyond image boundaries (no clamping)
             self.points[self.dragging_point] = (x, y)
+
+            # Display on both canvases to keep them in sync
+            self.display_on_canvas()
+            self.display_on_tab_canvas()
+        elif self.dragging_midpoint is not None:
+            # Update midpoint position
+            x, y = canvas_helper.canvas_to_image_coords(event.x, event.y)
+
+            midpoint_type, index, point_type = self.dragging_midpoint
+            if midpoint_type == "horizontal":
+                top_mid, bottom_mid = self.horizontal_midpoints[index]
+                if point_type == "top":
+                    self.horizontal_midpoints[index] = ((x, y), bottom_mid)
+                else:  # "bottom"
+                    self.horizontal_midpoints[index] = (top_mid, (x, y))
 
             # Display on both canvases to keep them in sync
             self.display_on_canvas()
@@ -1671,9 +1877,16 @@ class DewarpGUI:
             self.dragging_point = None
             self.drag_start = None
             canvas_widget.config(cursor="cross")
-            # Recalculate dimensions and auto-apply after dragging a point
+            # Recalculate dimensions and auto-apply after dragging a corner point
             if len(self.points) == 4:
                 self.calculate_output_dimensions()
+                self.apply_transform()
+        elif self.dragging_midpoint is not None:
+            self.dragging_midpoint = None
+            self.drag_start = None
+            canvas_widget.config(cursor="cross")
+            # Auto-apply transform after dragging midpoint
+            if len(self.points) == 4:
                 self.apply_transform()
         elif self.dragging_scale_point is not None:
             self.dragging_scale_point = None
@@ -1684,6 +1897,8 @@ class DewarpGUI:
 
     def reset_points(self):
         self.points = []
+        self.horizontal_midpoints = []  # Clear midpoints when corners are reset
+        self.dragging_midpoint = None
         self.transformed_image = None
         self.transform_btn.config(state=tk.DISABLED)
         self.file_menu.entryconfig("Save Result...", state=tk.DISABLED)
@@ -1764,6 +1979,115 @@ class DewarpGUI:
     def order_points(self, pts):
         """Order points as: top-left, top-right, bottom-right, bottom-left"""
         return self.corner_detector.order_points(pts)
+
+    def get_edge_at_position(self, x, y, threshold=15):
+        """
+        Check if click is near an edge of the quadrilateral.
+
+        Returns ("top", t), ("bottom", t), ("left", t), ("right", t) or None,
+        where t is the parameter (0-1) along the edge where the click is closest.
+        """
+        if len(self.points) != 4:
+            return None
+
+        ordered = self.order_points(self.points)
+        tl, tr, br, bl = ordered
+
+        # Define edges as line segments
+        edges = {
+            "top": (tl, tr),
+            "bottom": (bl, br),
+            "left": (tl, bl),
+            "right": (tr, br)
+        }
+
+        min_distance = threshold
+        closest_edge = None
+        closest_t = 0
+
+        for edge_name, (p1, p2) in edges.items():
+            # Calculate distance from point to line segment
+            # Vector from p1 to p2
+            dx = p2[0] - p1[0]
+            dy = p2[1] - p1[1]
+
+            # Vector from p1 to click point
+            px = x - p1[0]
+            py = y - p1[1]
+
+            # Length squared of edge
+            length_sq = dx * dx + dy * dy
+
+            if length_sq == 0:
+                continue
+
+            # Parameter t (0-1) of closest point on line segment
+            t = max(0, min(1, (px * dx + py * dy) / length_sq))
+
+            # Closest point on line segment
+            closest_x = p1[0] + t * dx
+            closest_y = p1[1] + t * dy
+
+            # Distance from click to closest point
+            dist = np.sqrt((x - closest_x)**2 + (y - closest_y)**2)
+
+            if dist < min_distance:
+                min_distance = dist
+                closest_edge = edge_name
+                closest_t = t
+
+        if closest_edge:
+            return (closest_edge, closest_t)
+        return None
+
+    def get_midpoint_at_position(self, x, y, threshold=15):
+        """
+        Check if click is near an existing midpoint.
+
+        Returns ("horizontal", index, "top"|"bottom") or None.
+        """
+        for i, (top_mid, bottom_mid) in enumerate(self.horizontal_midpoints):
+            # Check top midpoint
+            dist = np.sqrt((x - top_mid[0])**2 + (y - top_mid[1])**2)
+            if dist <= threshold:
+                return ("horizontal", i, "top")
+
+            # Check bottom midpoint
+            dist = np.sqrt((x - bottom_mid[0])**2 + (y - bottom_mid[1])**2)
+            if dist <= threshold:
+                return ("horizontal", i, "bottom")
+
+        return None
+
+    def add_horizontal_midpoint(self, t):
+        """
+        Add a horizontal midpoint at parameter t (0-1) along top/bottom edges.
+
+        Creates a pair of midpoints on the top and bottom edges that can be
+        dragged independently to follow the document's curve.
+        """
+        if len(self.points) != 4:
+            return
+
+        ordered = self.order_points(self.points)
+        tl, tr, br, bl = ordered
+
+        # Calculate midpoint on top edge (TL -> TR)
+        top_mid_x = tl[0] + t * (tr[0] - tl[0])
+        top_mid_y = tl[1] + t * (tr[1] - tl[1])
+
+        # Calculate corresponding midpoint on bottom edge (BL -> BR)
+        bottom_mid_x = bl[0] + t * (br[0] - bl[0])
+        bottom_mid_y = bl[1] + t * (br[1] - bl[1])
+
+        # Add the midpoint pair
+        self.horizontal_midpoints.append(
+            ((top_mid_x, top_mid_y), (bottom_mid_x, bottom_mid_y))
+        )
+
+        # Redraw to show new midpoint
+        self.display_on_canvas()
+        self.display_on_tab_canvas()
 
     def calculate_output_dimensions(self):
         """Calculate output dimensions based on the distances between selected points"""
@@ -1923,24 +2247,34 @@ class DewarpGUI:
             output_width = self.units_to_pixels(width_value)
             output_height = self.units_to_pixels(height_value)
 
-            # Destination points
-            dst = np.array([
-                [0, 0],
-                [output_width - 1, 0],
-                [output_width - 1, output_height - 1],
-                [0, output_height - 1]], dtype="float32")
+            # Check if we have midpoints for piecewise transform
+            if self.horizontal_midpoints:
+                # Piecewise transform for curved/wrinkled documents
+                self.transformed_image = self._apply_piecewise_transform(
+                    rect, output_width, output_height
+                )
+            else:
+                # Standard single perspective transform
+                # Destination points
+                dst = np.array([
+                    [0, 0],
+                    [output_width - 1, 0],
+                    [output_width - 1, output_height - 1],
+                    [0, output_height - 1]], dtype="float32")
 
-            # Compute perspective transform
-            M = cv2.getPerspectiveTransform(rect, dst)
+                # Compute perspective transform
+                M = cv2.getPerspectiveTransform(rect, dst)
 
-            # Convert to BGR for warpPerspective, then back to RGB
-            original_bgr = cv2.cvtColor(self.original_image, cv2.COLOR_RGB2BGR)
-            transformed_bgr = cv2.warpPerspective(original_bgr, M, (output_width, output_height))
-            self.transformed_image = cv2.cvtColor(transformed_bgr, cv2.COLOR_BGR2RGB)
+                # Convert to BGR for warpPerspective, then back to RGB
+                original_bgr = cv2.cvtColor(self.original_image, cv2.COLOR_RGB2BGR)
+                transformed_bgr = cv2.warpPerspective(original_bgr, M, (output_width, output_height))
+                self.transformed_image = cv2.cvtColor(transformed_bgr, cv2.COLOR_BGR2RGB)
 
             # Get units abbreviation for display
             units_abbr = "px" if self.units.get() == "pixels" else ("in" if self.units.get() == "inches" else "mm")
-            status_msg = f"Transform applied! Output: {width_value:.1f}x{height_value:.1f}{units_abbr} @ {dpi}DPI ({output_width}x{output_height}px)"
+            num_segments = len(self.horizontal_midpoints) + 1 if self.horizontal_midpoints else 1
+            segment_info = f" [{num_segments} segments]" if num_segments > 1 else ""
+            status_msg = f"Transform applied! Output: {width_value:.1f}x{height_value:.1f}{units_abbr} @ {dpi}DPI ({output_width}x{output_height}px){segment_info}"
 
         # Reset zoom and pan for new result (both canvases)
         self.right_canvas.reset_view()
@@ -1951,6 +2285,115 @@ class DewarpGUI:
         self.display_on_tab_result()
         self.status_label.config(text=status_msg)
         self.file_menu.entryconfig("Save Result...", state=tk.NORMAL)
+
+    def _apply_piecewise_transform(self, rect, output_width, output_height):
+        """
+        Apply piecewise perspective transform for curved/wrinkled documents.
+
+        Splits the quadrilateral at midpoints and transforms each segment separately,
+        then stitches them together into a single output image.
+
+        The key insight is that we need to calculate segment widths based on the
+        actual edge lengths in the source image, not just the t-parameter position.
+        This ensures seamless stitching without discontinuities.
+
+        Args:
+            rect: Ordered corner points [tl, tr, br, bl]
+            output_width: Total output width in pixels
+            output_height: Total output height in pixels
+
+        Returns:
+            numpy array: Transformed image in RGB format
+        """
+        (tl, tr, br, bl) = rect
+
+        # Sort midpoints by their t-value (position along the edge)
+        def get_t_value(midpoint):
+            top_mid = midpoint[0]
+            top_vec = (tr[0] - tl[0], tr[1] - tl[1])
+            point_vec = (top_mid[0] - tl[0], top_mid[1] - tl[1])
+            dot_product = point_vec[0] * top_vec[0] + point_vec[1] * top_vec[1]
+            vec_length_sq = top_vec[0] * top_vec[0] + top_vec[1] * top_vec[1]
+            return dot_product / vec_length_sq if vec_length_sq > 0 else 0
+
+        sorted_midpoints = sorted(self.horizontal_midpoints, key=get_t_value)
+
+        # Build list of all vertical divider points (corners + midpoints)
+        # Each entry is (top_point, bottom_point)
+        dividers = [(tl, bl)]
+        for mp in sorted_midpoints:
+            dividers.append((mp[0], mp[1]))
+        dividers.append((tr, br))
+
+        # Calculate the "width" of each segment based on average of top and bottom edge lengths
+        # This gives us proportional widths that account for the actual geometry
+        segment_lengths = []
+        for i in range(len(dividers) - 1):
+            top_start, bot_start = dividers[i]
+            top_end, bot_end = dividers[i + 1]
+
+            # Length of top edge segment
+            top_len = np.sqrt((top_end[0] - top_start[0])**2 + (top_end[1] - top_start[1])**2)
+            # Length of bottom edge segment
+            bot_len = np.sqrt((bot_end[0] - bot_start[0])**2 + (bot_end[1] - bot_start[1])**2)
+            # Use average as the representative width
+            segment_lengths.append((top_len + bot_len) / 2)
+
+        total_length = sum(segment_lengths)
+
+        # Calculate pixel widths for each segment, ensuring they sum to output_width
+        segment_widths = []
+        remaining_width = output_width
+        for i, length in enumerate(segment_lengths):
+            if i == len(segment_lengths) - 1:
+                # Last segment gets remaining width to avoid rounding errors
+                segment_widths.append(remaining_width)
+            else:
+                width = int(round((length / total_length) * output_width))
+                segment_widths.append(width)
+                remaining_width -= width
+
+        # Create output image
+        output_image = np.zeros((output_height, output_width, 3), dtype=np.uint8)
+
+        # Convert to BGR for warpPerspective
+        original_bgr = cv2.cvtColor(self.original_image, cv2.COLOR_RGB2BGR)
+
+        # Process each segment
+        dst_x = 0
+        for i in range(len(dividers) - 1):
+            top_start, bot_start = dividers[i]
+            top_end, bot_end = dividers[i + 1]
+
+            segment_width = segment_widths[i]
+            if segment_width <= 0:
+                continue
+
+            # Source points for this segment
+            src_pts = np.array([
+                top_start, top_end, bot_end, bot_start
+            ], dtype="float32")
+
+            # Destination points - a rectangle strip
+            dst_pts = np.array([
+                [0, 0],
+                [segment_width - 1, 0],
+                [segment_width - 1, output_height - 1],
+                [0, output_height - 1]
+            ], dtype="float32")
+
+            # Compute and apply perspective transform for this segment
+            M = cv2.getPerspectiveTransform(src_pts, dst_pts)
+            segment_transformed = cv2.warpPerspective(
+                original_bgr, M, (segment_width, output_height)
+            )
+
+            # Place this segment in the output image
+            output_image[:, dst_x:dst_x + segment_width] = segment_transformed
+            dst_x += segment_width
+
+        # Convert back to RGB
+        return cv2.cvtColor(output_image, cv2.COLOR_BGR2RGB)
 
     def display_result(self):
         if self.transformed_image is None:
