@@ -47,10 +47,10 @@
 - [x] All tests pass (45 tests)
 
 ### Prompt 3: Export CornerSet from lib package
-- [ ] Update `lib/__init__.py`
-- [ ] Add import for CornerSet
-- [ ] Add 'CornerSet' to `__all__`
-- [ ] Verify import: `python -c "from lib import CornerSet; print(CornerSet)"`
+- [x] Update `lib/__init__.py`
+- [x] Add import for CornerSet
+- [x] Add 'CornerSet' to `__all__`
+- [x] Verify import: `python -c "from lib import CornerSet; print(CornerSet)"`
 
 ---
 
@@ -269,7 +269,7 @@
 - [ ] `test/test_corner_integration.py`
 
 ### Modified Files
-- [ ] `lib/__init__.py`
+- [x] `lib/__init__.py`
 - [ ] `lib/corner_detector.py`
 - [ ] `dewarp.py`
 - [ ] `CLAUDE.md`
@@ -288,7 +288,7 @@
 |------|--------|--------|-------|
 | 2026-02-03 | 1 | Complete | CornerSet dataclass created with full validation |
 | 2026-02-03 | 2 | Complete | 45 unit tests for CornerSet, all passing |
-| | 3 | Not Started | |
+| 2026-02-03 | 3 | Complete | CornerSet exported from lib package |
 | | 4 | Not Started | |
 | | 5 | Not Started | |
 | | 6 | Not Started | |

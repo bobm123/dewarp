@@ -6,10 +6,12 @@ from .unit_converter import UnitConverter
 from .image_canvas import ImageCanvas
 from .corner_detector import CornerDetector
 from .scale_calibrator import ScaleCalibrator
+from .corner_set import CornerSet
 
 __all__ = [
     'UnitConverter',
     'ImageCanvas',
     'CornerDetector',
     'ScaleCalibrator',
+    'CornerSet',
 ]
