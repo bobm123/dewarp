@@ -131,3 +131,11 @@ images/
 
 # Windows null file
 nul
+
+#Project specific
+DewarpCornersUpdateSpec.txt
+notes.txt
+prompt_plan.md
+refacto_plan.md
+review.md
+test/test-scaled.jpg
