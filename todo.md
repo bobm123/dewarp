@@ -57,21 +57,21 @@
 ## Phase 2: Fallback Corner Generation
 
 ### Prompt 4: Create Fallback Corner Generator
-- [ ] Add `default_corners()` function to `lib/corner_set.py`
-- [ ] Function signature: `default_corners(width, height, inset_ratio=0.03) -> CornerSet`
-- [ ] Calculate inset from edges
-- [ ] Generate 4 corners:
-  - [ ] Top-left: (inset_x, inset_y)
-  - [ ] Top-right: (width - inset_x, inset_y)
-  - [ ] Bottom-right: (width - inset_x, height - inset_y)
-  - [ ] Bottom-left: (inset_x, height - inset_y)
-- [ ] Return CornerSet with source="fallback"
-- [ ] Add validation:
-  - [ ] Positive width/height
-  - [ ] inset_ratio between 0 and 0.5
-- [ ] Add docstring
-- [ ] Update `lib/__init__.py` to export `default_corners`
-- [ ] Verify: `python -c "from lib import default_corners; print(default_corners(100, 100))"`
+- [x] Add `default_corners()` function to `lib/corner_set.py`
+- [x] Function signature: `default_corners(width, height, inset_ratio=0.03) -> CornerSet`
+- [x] Calculate inset from edges
+- [x] Generate 4 corners:
+  - [x] Top-left: (inset_x, inset_y)
+  - [x] Top-right: (width - inset_x, inset_y)
+  - [x] Bottom-right: (width - inset_x, height - inset_y)
+  - [x] Bottom-left: (inset_x, height - inset_y)
+- [x] Return CornerSet with source="fallback"
+- [x] Add validation:
+  - [x] Positive width/height
+  - [x] inset_ratio between 0 and 0.5
+- [x] Add docstring
+- [x] Update `lib/__init__.py` to export `default_corners`
+- [x] Verify: `python -c "from lib import default_corners; print(default_corners(100, 100))"`
 
 ### Prompt 5: Add Fallback Corner Tests
 - [ ] Add tests to `test/test_corner_set.py`
@@ -289,7 +289,7 @@
 | 2026-02-03 | 1 | Complete | CornerSet dataclass created with full validation |
 | 2026-02-03 | 2 | Complete | 45 unit tests for CornerSet, all passing |
 | 2026-02-03 | 3 | Complete | CornerSet exported from lib package |
-| | 4 | Not Started | |
+| 2026-02-03 | 4 | Complete | default_corners() function with validation |
 | | 5 | Not Started | |
 | | 6 | Not Started | |
 | | 7 | Not Started | |

@@ -147,3 +147,82 @@ class CornerSet:
         # Convert each point to a tuple
         normalized_points = [tuple(p) for p in points]
         return cls(points=normalized_points, source=source, confidence=confidence)
+
+
+def default_corners(
+    width: int,
+    height: int,
+    inset_ratio: float = 0.03
+) -> CornerSet:
+    """
+    Generate fallback corner points placed inside the image boundaries.
+
+    This function creates deterministic corner positions that are guaranteed to be
+    strictly within the image bounds. Use this when auto-detection fails or as
+    initial corners before detection runs.
+
+    The corners are placed symmetrically, inset from each edge by a percentage
+    of the image dimensions. This ensures:
+    - Immediate user interaction is possible
+    - Corners form a valid convex quadrilateral
+    - All points satisfy: 0 < x < width and 0 < y < height
+
+    Args:
+        width: Image width in pixels. Must be positive.
+        height: Image height in pixels. Must be positive.
+        inset_ratio: Fraction of dimension to inset from edges (default 0.03 = 3%).
+            Must be > 0 and < 0.5. Values >= 0.5 would cause corners to
+            overlap or cross.
+
+    Returns:
+        CornerSet with source="fallback", confidence=None, and four corner points:
+            [0] top-left:     (inset_x, inset_y)
+            [1] top-right:    (width - inset_x, inset_y)
+            [2] bottom-right: (width - inset_x, height - inset_y)
+            [3] bottom-left:  (inset_x, height - inset_y)
+
+    Raises:
+        ValueError: If width or height is not positive, or inset_ratio is invalid.
+
+    Example:
+        >>> corners = default_corners(1000, 800)
+        >>> corners.points[0]  # top-left
+        (30.0, 24.0)
+        >>> corners.source
+        'fallback'
+    """
+    # Validate width
+    if not isinstance(width, (int, float)) or width <= 0:
+        raise ValueError(f"width must be a positive number, got {width}")
+
+    # Validate height
+    if not isinstance(height, (int, float)) or height <= 0:
+        raise ValueError(f"height must be a positive number, got {height}")
+
+    # Validate inset_ratio
+    if not isinstance(inset_ratio, (int, float)):
+        raise ValueError(
+            f"inset_ratio must be a number, got {type(inset_ratio).__name__}"
+        )
+    if inset_ratio <= 0:
+        raise ValueError(
+            f"inset_ratio must be greater than 0, got {inset_ratio}"
+        )
+    if inset_ratio >= 0.5:
+        raise ValueError(
+            f"inset_ratio must be less than 0.5, got {inset_ratio}"
+        )
+
+    # Calculate inset distances
+    inset_x = width * inset_ratio
+    inset_y = height * inset_ratio
+
+    # Generate the four corners (clockwise from top-left)
+    points = [
+        (inset_x, inset_y),                      # Top-left
+        (width - inset_x, inset_y),              # Top-right
+        (width - inset_x, height - inset_y),    # Bottom-right
+        (inset_x, height - inset_y),            # Bottom-left
+    ]
+
+    return CornerSet(points=points, source="fallback", confidence=None)
