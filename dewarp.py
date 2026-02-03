@@ -72,7 +72,7 @@ class DewarpGUI:
         if current not in display_names:
             self.page_size_var.set("Custom")
 
-    def __init__(self, root, dpi=300, units="mm", crop=False, auto_detect=False):
+    def __init__(self, root, dpi=300, units="mm", crop=False, auto_detect=True):
         self.root = root
         self.root.title("Dewarp")
 
@@ -148,7 +148,7 @@ class DewarpGUI:
         # Crop mode (from command line or default False = transform entire image)
         self.crop_image = tk.BooleanVar(value=crop)
 
-        # Auto-detect corners on load (from command line or default False)
+        # Auto-detect corners on load (from command line or default True)
         self.auto_detect_on_load = tk.BooleanVar(value=auto_detect)
 
         # Track if user has manually set dimensions
@@ -2272,8 +2272,8 @@ def main():
                         help='Measurement units for dimensions (default: mm)')
     parser.add_argument('--crop', action='store_true',
                         help='Enable crop mode (crop to selected points instead of transforming entire image)')
-    parser.add_argument('--auto-detect', action='store_true',
-                        help='Enable automatic corner detection when loading images')
+    parser.add_argument('--no-auto-detect', dest='auto_detect', action='store_false', default=True,
+                        help='Disable automatic corner detection when loading images (enabled by default)')
     parser.add_argument('--log', action='store_true',
                         help='Enable logging of user actions to dewarp.log')
     args = parser.parse_args()
