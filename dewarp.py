@@ -1419,11 +1419,15 @@ class DewarpGUI:
         # Get filename for status message
         import os
         filename = os.path.basename(file_path)
-        self.status_label.config(text=f"Loaded {filename}. Corners placed at edges - adjust or click Auto.")
 
-        # Auto-detect corners if preference is enabled (may replace fallback corners)
+        # Always apply transform with fallback corners first (like Reset button)
+        self.apply_transform()
+
+        # If preference is ON, also run auto-detection (like Auto button after Reset)
         if self.auto_detect_on_load.get():
             self.auto_detect_corners(show_debug=False)
+        else:
+            self.status_label.config(text=f"Loaded {filename}. Corners at edges - adjust or click Auto.")
 
     def display_on_canvas(self):
         if self.image is None:
@@ -1756,23 +1760,45 @@ class DewarpGUI:
             canvas_widget.config(cursor="cross")
 
     def reset_points(self):
-        self._corner_set = None
-        self._pending_points = []
+        # Clear the transformed result
         self.transformed_image = None
-        self.transform_btn.config(state=tk.DISABLED)
         self.file_menu.entryconfig("Save Result...", state=tk.DISABLED)
         self.result_canvas.delete("all")
 
-        # Clear dimension fields and reset manual flag
-        self._updating_dimensions = True
-        self.width_var.set("")
-        self.height_var.set("")
-        self._updating_dimensions = False
+        # Reset dimension manual flag
         self.dimensions_manually_set = False
 
         if self.image is not None:
+            # Place fallback corners at image boundaries (instead of clearing)
+            h, w = self.image.shape[:2]
+            self._corner_set = default_corners(w, h)
+            self._pending_points = list(self._corner_set.points)
+
+            # Calculate dimensions and enable transform
+            self.calculate_output_dimensions()
+            self.transform_btn.config(state=tk.NORMAL)
+            self.tab_transform_btn.config(state=tk.NORMAL)
+
+            # Re-display and auto-apply transform
             self.display_on_canvas()
-            self.status_label.config(text="Points reset. Click 4 corner points to begin.")
+            self.display_on_tab_canvas()
+            self.apply_transform()
+
+            self.status_label.config(text="Corners reset to image boundaries. Adjust or click Auto.")
+        else:
+            # No image loaded - clear everything
+            self._corner_set = None
+            self._pending_points = []
+            self.transform_btn.config(state=tk.DISABLED)
+            self.tab_transform_btn.config(state=tk.DISABLED)
+
+            # Clear dimension fields
+            self._updating_dimensions = True
+            self.width_var.set("")
+            self.height_var.set("")
+            self._updating_dimensions = False
+
+            self.status_label.config(text="Load an image to begin.")
 
     def auto_detect_corners(self, show_debug=False):
         """Automatically detect document corners using edge and contour detection"""
