@@ -25,26 +25,26 @@
 - [x] Verify file runs without errors: `python -c "from lib.corner_set import CornerSet"`
 
 ### Prompt 2: Add CornerSet Unit Tests
-- [ ] Create `test/test_corner_set.py`
-- [ ] Test valid construction:
-  - [ ] CornerSet with source="auto" and confidence
-  - [ ] CornerSet with source="fallback" and confidence=None
-  - [ ] CornerSet with source="manual"
-  - [ ] Using `from_list()` class method
-- [ ] Test validation failures (ValueError):
-  - [ ] Less than 4 points
-  - [ ] More than 4 points
-  - [ ] Points with wrong tuple length
-  - [ ] Invalid source value
-  - [ ] Confidence out of range
-  - [ ] Non-numeric point values
-- [ ] Test edge cases:
-  - [ ] Points at (0, 0)
-  - [ ] Negative coordinates
-  - [ ] Very large coordinates
-  - [ ] Integer vs float coordinates
-- [ ] Run tests: `pytest test/test_corner_set.py -v`
-- [ ] All tests pass
+- [x] Create `test/test_corner_set.py`
+- [x] Test valid construction:
+  - [x] CornerSet with source="auto" and confidence
+  - [x] CornerSet with source="fallback" and confidence=None
+  - [x] CornerSet with source="manual"
+  - [x] Using `from_list()` class method
+- [x] Test validation failures (ValueError):
+  - [x] Less than 4 points
+  - [x] More than 4 points
+  - [x] Points with wrong tuple length
+  - [x] Invalid source value
+  - [x] Confidence out of range
+  - [x] Non-numeric point values
+- [x] Test edge cases:
+  - [x] Points at (0, 0)
+  - [x] Negative coordinates
+  - [x] Very large coordinates
+  - [x] Integer vs float coordinates
+- [x] Run tests: `pytest test/test_corner_set.py -v`
+- [x] All tests pass (45 tests)
 
 ### Prompt 3: Export CornerSet from lib package
 - [ ] Update `lib/__init__.py`
@@ -264,7 +264,7 @@
 
 ### New Files
 - [x] `lib/corner_set.py`
-- [ ] `test/test_corner_set.py`
+- [x] `test/test_corner_set.py`
 - [ ] `test/test_corner_detector_contract.py`
 - [ ] `test/test_corner_integration.py`
 
@@ -287,7 +287,7 @@
 | Date | Prompt | Status | Notes |
 |------|--------|--------|-------|
 | 2026-02-03 | 1 | Complete | CornerSet dataclass created with full validation |
-| | 2 | Not Started | |
+| 2026-02-03 | 2 | Complete | 45 unit tests for CornerSet, all passing |
 | | 3 | Not Started | |
 | | 4 | Not Started | |
 | | 5 | Not Started | |
