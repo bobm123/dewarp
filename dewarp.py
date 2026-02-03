@@ -16,7 +16,7 @@ from PIL import Image, ImageTk
 from pillow_heif import register_heif_opener  # For HEIC file support
 
 # Import our modules
-from lib import UnitConverter, ImageCanvas, CornerDetector, ScaleCalibrator
+from lib import UnitConverter, ImageCanvas, CornerDetector, ScaleCalibrator, CornerSet, default_corners
 
 # Register HEIF opener with Pillow to enable HEIC support
 register_heif_opener()
@@ -100,7 +100,8 @@ class DewarpGUI:
         self.display_image = None
         self.original_image = None
         self.original_file_path = None
-        self.points = []
+        self._corner_set = None  # CornerSet when we have 4 corners
+        self._pending_points = []  # For building up corners manually (0-3 points)
         self.transformed_image = None
 
         # Canvas dimensions (will be set in setup_ui)
@@ -195,6 +196,52 @@ class DewarpGUI:
     @property
     def scale_factor(self):
         return self.scale_calibrator.get_scale_factor()
+
+    @property
+    def corner_set(self):
+        """Get the current CornerSet (or None if not set)."""
+        return self._corner_set
+
+    @corner_set.setter
+    def corner_set(self, value):
+        """Set the CornerSet and sync pending points."""
+        self._corner_set = value
+        if value is not None:
+            # Keep pending_points in sync for any code that reads it
+            self._pending_points = list(value.points)
+        else:
+            self._pending_points = []
+
+    @property
+    def points(self):
+        """
+        Get the current corner points (backward compatibility).
+
+        Returns the points from corner_set if available (4 points),
+        otherwise returns pending_points (0-3 points being built up).
+        """
+        if self._corner_set is not None:
+            return list(self._corner_set.points)
+        return self._pending_points
+
+    @points.setter
+    def points(self, value):
+        """
+        Set corner points (backward compatibility).
+
+        If setting to empty list, clears corner_set.
+        If setting to 4 points, creates a CornerSet with source='manual'.
+        """
+        if not value:  # Empty list or None
+            self._corner_set = None
+            self._pending_points = []
+        elif len(value) == 4:
+            self._corner_set = CornerSet(points=list(value), source="manual")
+            self._pending_points = list(value)
+        else:
+            # Less than 4 points - store as pending
+            self._corner_set = None
+            self._pending_points = list(value)
 
     def setup_ui(self):
         # Calculate canvas dimensions based on screen size
@@ -1337,7 +1384,6 @@ class DewarpGUI:
         self.image = self.original_image
 
         # Reset state
-        self.points = []
         self.transformed_image = None
         self.left_canvas.reset_view()
 
@@ -1356,12 +1402,26 @@ class DewarpGUI:
         # Reset page size selector to Custom
         self.page_size_var.set("Custom")
 
-        # Display the image on both canvases
+        # Generate initial fallback corners (guaranteed 4 points inside bounds)
+        h, w = self.image.shape[:2]
+        self._corner_set = default_corners(w, h)
+        self._pending_points = list(self._corner_set.points)
+
+        # Display the image with corners on both canvases
         self.display_on_canvas()
         self.display_on_tab_canvas()
-        self.status_label.config(text=f"Image loaded (Input DPI: {self.input_dpi}). Click 4 corners (drag to adjust). Drag to pan, scroll to zoom.")
 
-        # Auto-detect corners if preference is enabled
+        # Calculate dimensions and enable transform (we always have 4 corners now)
+        self.calculate_output_dimensions()
+        self.transform_btn.config(state=tk.NORMAL)
+        self.tab_transform_btn.config(state=tk.NORMAL)
+
+        # Get filename for status message
+        import os
+        filename = os.path.basename(file_path)
+        self.status_label.config(text=f"Loaded {filename}. Corners placed at edges - adjust or click Auto.")
+
+        # Auto-detect corners if preference is enabled (may replace fallback corners)
         if self.auto_detect_on_load.get():
             self.auto_detect_corners(show_debug=False)
 
@@ -1602,29 +1662,35 @@ class DewarpGUI:
             self.dragging_point = point_idx
             self.drag_start = (event.x, event.y)
             canvas_widget.config(cursor="hand2")
-        elif len(self.points) < 4:
+        elif len(self._pending_points) < 4:
             # Add new point - convert canvas coordinates to image coordinates
             x, y = canvas_helper.canvas_to_image_coords(event.x, event.y)
 
             # Allow points beyond image boundaries (no clamping)
-            self.points.append((x, y))
-            logging.info(f"Point {len(self.points)} added at ({x:.1f}, {y:.1f})")
+            self._pending_points.append((x, y))
+            logging.info(f"Point {len(self._pending_points)} added at ({x:.1f}, {y:.1f})")
 
             # Display on both canvases to keep them in sync
             self.display_on_canvas()
             self.display_on_tab_canvas()
 
-            if len(self.points) == 4:
+            if len(self._pending_points) == 4:
+                # Create CornerSet now that we have 4 points
+                self._corner_set = CornerSet(
+                    points=list(self._pending_points),
+                    source="manual"
+                )
                 self.calculate_output_dimensions()
                 self.transform_btn.config(state=tk.NORMAL)
                 if self.layout_mode == "tabbed":
                     self.tab_transform_btn.config(state=tk.NORMAL)
                 # Auto-apply transform when 4th point is placed
                 self.apply_transform()
-                self.status_label.config(text="Transform applied. Adjust points if needed.")
+                self.status_label.config(text="4 corners placed manually. Drag to adjust or click Apply.")
             else:
                 labels = ["top-left", "top-right", "bottom-right", "bottom-left"]
-                self.status_label.config(text=f"Point {len(self.points)}/4 added. Suggest: {labels[len(self.points)]}")
+                next_label = labels[len(self._pending_points)] if len(self._pending_points) < 4 else ""
+                self.status_label.config(text=f"Point {len(self._pending_points)}/4 added. Suggest: {next_label}")
         else:
             # All 4 points already placed, start panning
             canvas_helper.start_pan(event.x, event.y)
@@ -1642,7 +1708,13 @@ class DewarpGUI:
             x, y = canvas_helper.canvas_to_image_coords(event.x, event.y)
 
             # Allow points beyond image boundaries (no clamping)
-            self.points[self.dragging_point] = (x, y)
+            # Update pending points and corner_set (marking as manual adjustment)
+            self._pending_points[self.dragging_point] = (x, y)
+            if self._corner_set is not None:
+                self._corner_set = CornerSet(
+                    points=list(self._pending_points),
+                    source="manual"
+                )
 
             # Display on both canvases to keep them in sync
             self.display_on_canvas()
@@ -1675,6 +1747,7 @@ class DewarpGUI:
             if len(self.points) == 4:
                 self.calculate_output_dimensions()
                 self.apply_transform()
+                self.status_label.config(text="Corner adjusted. Drag to adjust more or click Apply.")
         elif self.dragging_scale_point is not None:
             self.dragging_scale_point = None
             canvas_widget.config(cursor="crosshair")
@@ -1683,7 +1756,8 @@ class DewarpGUI:
             canvas_widget.config(cursor="cross")
 
     def reset_points(self):
-        self.points = []
+        self._corner_set = None
+        self._pending_points = []
         self.transformed_image = None
         self.transform_btn.config(state=tk.DISABLED)
         self.file_menu.entryconfig("Save Result...", state=tk.DISABLED)
@@ -1706,35 +1780,34 @@ class DewarpGUI:
             self.status_label.config(text="Please load an image first")
             return
 
-        # Use CornerDetector to find corners
-        detected_points = self.corner_detector.detect(self.image)
+        # Use CornerDetector to find corners - always returns a CornerSet
+        result = self.corner_detector.detect(self.image)
 
-        if detected_points is not None:
-            # Set the detected points
-            self.points = detected_points
+        # Store the CornerSet directly
+        self._corner_set = result
+        self._pending_points = list(result.points)
 
-            # Update display
-            self.display_on_canvas()
-            self.display_on_tab_canvas()
+        # Update display
+        self.display_on_canvas()
+        self.display_on_tab_canvas()
 
-            # Calculate dimensions and enable transform
-            self.calculate_output_dimensions()
-            self.transform_btn.config(state=tk.NORMAL)
-            self.tab_transform_btn.config(state=tk.NORMAL)
+        # Calculate dimensions and enable transform
+        self.calculate_output_dimensions()
+        self.transform_btn.config(state=tk.NORMAL)
+        self.tab_transform_btn.config(state=tk.NORMAL)
 
-            # Auto-apply transform after auto-detection
-            self.apply_transform()
+        # Auto-apply transform after detection
+        self.apply_transform()
+
+        # Update status based on detection source
+        if result.source == "auto":
             self.status_label.config(text="Auto-detected 4 corners and applied transform. Adjust points if needed.")
-
-            # Show debug window if enabled
-            if show_debug:
-                self._show_detection_debug()
         else:
-            self.status_label.config(text="Could not detect document corners. Try manual selection.")
+            self.status_label.config(text="Could not auto-detect. Using default corners - adjust as needed.")
 
-            # Show debug window to help diagnose
-            if show_debug:
-                self._show_detection_debug()
+        # Show debug window if enabled
+        if show_debug:
+            self._show_detection_debug()
 
     def _show_detection_debug(self):
         """Show debug window with edge detection and contour analysis"""

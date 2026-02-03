@@ -6,6 +6,8 @@ import logging
 import numpy as np
 import cv2
 
+from .corner_set import CornerSet, default_corners
+
 
 class CornerDetector:
     """
@@ -22,164 +24,213 @@ class CornerDetector:
         """Initialize the corner detector"""
         pass
 
-    def detect(self, image):
+    def detect(self, image) -> CornerSet:
         """
         Automatically detect document corners in an image.
 
+        This method guarantees to always return a valid CornerSet with exactly
+        4 corner points. If auto-detection fails for any reason, fallback
+        corners are returned instead.
+
         Args:
-            image: numpy array in RGB format
+            image: numpy array in RGB format (height, width, 3)
 
         Returns:
-            List of 4 corner points [(x, y), ...] ordered as:
-            [top-left, top-right, bottom-right, bottom-left]
-            Returns None if detection fails
+            CornerSet with:
+            - points: 4 corners ordered [top-left, top-right, bottom-right, bottom-left]
+            - source: "auto" if detection succeeded, "fallback" if using default corners
+            - confidence: None (reserved for future use)
+
+        Raises:
+            ValueError: If image is None or has invalid shape.
+                This is the only exception this method raises.
+
+        Contract:
+            - ALWAYS returns exactly 4 points
+            - NEVER returns None
+            - NEVER raises exceptions other than ValueError for invalid input
+            - All points are guaranteed to be within image bounds
         """
+        # Validate input - this is the only place we raise exceptions
         if image is None:
-            return None
+            raise ValueError("image cannot be None")
+
+        if not isinstance(image, np.ndarray):
+            raise ValueError(f"image must be a numpy array, got {type(image).__name__}")
+
+        if image.ndim < 2:
+            raise ValueError(f"image must have at least 2 dimensions, got {image.ndim}")
+
+        # Get image dimensions
+        h, w = image.shape[:2]
+
+        if h <= 0 or w <= 0:
+            raise ValueError(f"image dimensions must be positive, got {w}x{h}")
 
         logging.info("Auto-detecting corners")
 
         try:
-            # Image dimensions
-            h, w = image.shape[:2]
-            image_area = h * w
+            # Attempt auto-detection
+            detected_points = self._detect_corners(image, w, h)
 
-            # Convert RGB to grayscale
-            gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
-
-            # Apply Gaussian blur to reduce noise
-            blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-
-            # Apply Canny edge detection with improved adaptive thresholds
-            # Use median-based thresholds, but with better handling for light/dark documents
-            median = np.median(blurred)
-
-            # For dark backgrounds (median < 100), use fixed thresholds that work better
-            # For light backgrounds, use adaptive thresholds
-            if median < 100:
-                # Dark background (like book on table) - use higher fixed thresholds
-                lower = 50
-                upper = 150
+            if detected_points is not None:
+                logging.info("Auto-detection succeeded")
+                return CornerSet(points=detected_points, source="auto", confidence=None)
             else:
-                # Light background - use adaptive thresholds
-                lower = int(max(0, 0.66 * median))
-                upper = int(min(255, 1.33 * median))
-
-            edges = cv2.Canny(blurred, lower, upper, apertureSize=3)
-
-            # Dilate edges slightly to close small gaps
-            kernel = np.ones((3, 3), np.uint8)
-            edges = cv2.dilate(edges, kernel, iterations=1)
-
-            # Find contours
-            contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-
-            # If very few edge pixels, try with more aggressive edge detection
-            edge_pixel_ratio = np.count_nonzero(edges) / image_area
-            if edge_pixel_ratio < 0.05 and len(contours) < 10:
-                # Try again with different parameters
-                edges2 = cv2.Canny(blurred, 30, 100, apertureSize=5)
-                edges2 = cv2.dilate(edges2, kernel, iterations=2)
-                contours2, _ = cv2.findContours(edges2, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-                if len(contours2) > len(contours):
-                    contours = contours2
-                    edges = edges2
-
-            # Sort contours by area (largest first)
-            contours = sorted(contours, key=cv2.contourArea, reverse=True)
-
-            # Find the largest quadrilateral contour
-            # Simple approach: find biggest 4-sided shape that isn't the image boundary
-            document_contour = None
-            border_threshold = min(h, w) * 0.02  # 2% of smaller dimension
-
-            for contour in contours[:20]:  # Check top 20 largest contours
-                peri = cv2.arcLength(contour, True)
-
-                # Try different epsilon values to get 4 vertices
-                for epsilon_factor in [0.02, 0.03, 0.04, 0.05]:
-                    approx = cv2.approxPolyDP(contour, epsilon_factor * peri, True)
-
-                    if len(approx) == 4:
-                        area = cv2.contourArea(approx)
-
-                        # Must be substantial (>5%) but not the whole image (<95%)
-                        if 0.05 * image_area < area < 0.95 * image_area:
-                            # Check if this is just the image boundary
-                            corners = approx.reshape(-1, 2)
-                            corners_at_boundary = 0
-
-                            for x, y in corners:
-                                # A corner is "at boundary" if it's very close to an edge
-                                at_left = x < border_threshold
-                                at_right = x > (w - border_threshold)
-                                at_top = y < border_threshold
-                                at_bottom = y > (h - border_threshold)
-
-                                # Must be near a corner (two edges), not just one edge
-                                if (at_left or at_right) and (at_top or at_bottom):
-                                    corners_at_boundary += 1
-
-                            # Skip if all 4 corners are at image corners (it's the boundary)
-                            if corners_at_boundary >= 4:
-                                continue
-
-                            document_contour = approx
-                            break
-
-                if document_contour is not None:
-                    break
-
-            # If no 4-sided contour found, try to detect document touching edges
-            if document_contour is None:
-                # Look for largest contour that might be partially off-screen
-                for contour in contours[:10]:
-                    area = cv2.contourArea(contour)
-                    if area > 0.20 * image_area:  # Must be substantial
-                        peri = cv2.arcLength(contour, True)
-                        approx = cv2.approxPolyDP(contour, 0.02 * peri, True)
-
-                        # Accept contours with 3-6 vertices (partial documents)
-                        if 3 <= len(approx) <= 6:
-                            # Check if any points are near image boundaries
-                            points = approx.reshape(-1, 2)
-                            near_boundary = False
-                            margin = 5  # pixels
-
-                            for pt in points:
-                                x, y = pt
-                                if (x < margin or x > w - margin or
-                                    y < margin or y > h - margin):
-                                    near_boundary = True
-                                    break
-
-                            if near_boundary:
-                                # Supplement with corner points if needed
-                                corner_points = self._supplement_with_corners(approx, w, h)
-                                if corner_points is not None and len(corner_points) == 4:
-                                    document_contour = corner_points
-                                    break
-
-            if document_contour is not None:
-                # Extract corner points
-                if len(document_contour) == 4:
-                    corners = document_contour.reshape(4, 2).astype(float)
-                else:
-                    corners = document_contour
-
-                # Convert to list of tuples
-                points = [(float(x), float(y)) for x, y in corners]
-
-                # Order points properly
-                ordered = self.order_points(points)
-                points = [(float(x), float(y)) for x, y in ordered]
-
-                return points
-            else:
-                return None
+                logging.info("Auto-detection found no document, using fallback corners")
+                return default_corners(w, h)
 
         except Exception as e:
-            logging.error(f"Auto-detection failed: {str(e)}")
+            # Catch ANY exception during detection and return fallback
+            logging.error(f"Auto-detection failed with exception: {str(e)}")
+            return default_corners(w, h)
+
+    def _detect_corners(self, image, w, h):
+        """
+        Internal method that performs the actual corner detection.
+
+        Args:
+            image: numpy array in RGB format
+            w: image width
+            h: image height
+
+        Returns:
+            List of 4 corner points [(x, y), ...] or None if detection fails
+        """
+        image_area = h * w
+
+        # Convert RGB to grayscale
+        gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+
+        # Apply Gaussian blur to reduce noise
+        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+
+        # Apply Canny edge detection with improved adaptive thresholds
+        # Use median-based thresholds, but with better handling for light/dark documents
+        median = np.median(blurred)
+
+        # For dark backgrounds (median < 100), use fixed thresholds that work better
+        # For light backgrounds, use adaptive thresholds
+        if median < 100:
+            # Dark background (like book on table) - use higher fixed thresholds
+            lower = 50
+            upper = 150
+        else:
+            # Light background - use adaptive thresholds
+            lower = int(max(0, 0.66 * median))
+            upper = int(min(255, 1.33 * median))
+
+        edges = cv2.Canny(blurred, lower, upper, apertureSize=3)
+
+        # Dilate edges slightly to close small gaps
+        kernel = np.ones((3, 3), np.uint8)
+        edges = cv2.dilate(edges, kernel, iterations=1)
+
+        # Find contours
+        contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+
+        # If very few edge pixels, try with more aggressive edge detection
+        edge_pixel_ratio = np.count_nonzero(edges) / image_area
+        if edge_pixel_ratio < 0.05 and len(contours) < 10:
+            # Try again with different parameters
+            edges2 = cv2.Canny(blurred, 30, 100, apertureSize=5)
+            edges2 = cv2.dilate(edges2, kernel, iterations=2)
+            contours2, _ = cv2.findContours(edges2, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+            if len(contours2) > len(contours):
+                contours = contours2
+                edges = edges2
+
+        # Sort contours by area (largest first)
+        contours = sorted(contours, key=cv2.contourArea, reverse=True)
+
+        # Find the largest quadrilateral contour
+        # Simple approach: find biggest 4-sided shape that isn't the image boundary
+        document_contour = None
+        border_threshold = min(h, w) * 0.02  # 2% of smaller dimension
+
+        for contour in contours[:20]:  # Check top 20 largest contours
+            peri = cv2.arcLength(contour, True)
+
+            # Try different epsilon values to get 4 vertices
+            for epsilon_factor in [0.02, 0.03, 0.04, 0.05]:
+                approx = cv2.approxPolyDP(contour, epsilon_factor * peri, True)
+
+                if len(approx) == 4:
+                    area = cv2.contourArea(approx)
+
+                    # Must be substantial (>5%) but not the whole image (<95%)
+                    if 0.05 * image_area < area < 0.95 * image_area:
+                        # Check if this is just the image boundary
+                        corners = approx.reshape(-1, 2)
+                        corners_at_boundary = 0
+
+                        for x, y in corners:
+                            # A corner is "at boundary" if it's very close to an edge
+                            at_left = x < border_threshold
+                            at_right = x > (w - border_threshold)
+                            at_top = y < border_threshold
+                            at_bottom = y > (h - border_threshold)
+
+                            # Must be near a corner (two edges), not just one edge
+                            if (at_left or at_right) and (at_top or at_bottom):
+                                corners_at_boundary += 1
+
+                        # Skip if all 4 corners are at image corners (it's the boundary)
+                        if corners_at_boundary >= 4:
+                            continue
+
+                        document_contour = approx
+                        break
+
+            if document_contour is not None:
+                break
+
+        # If no 4-sided contour found, try to detect document touching edges
+        if document_contour is None:
+            # Look for largest contour that might be partially off-screen
+            for contour in contours[:10]:
+                area = cv2.contourArea(contour)
+                if area > 0.20 * image_area:  # Must be substantial
+                    peri = cv2.arcLength(contour, True)
+                    approx = cv2.approxPolyDP(contour, 0.02 * peri, True)
+
+                    # Accept contours with 3-6 vertices (partial documents)
+                    if 3 <= len(approx) <= 6:
+                        # Check if any points are near image boundaries
+                        points = approx.reshape(-1, 2)
+                        near_boundary = False
+                        margin = 5  # pixels
+
+                        for pt in points:
+                            x, y = pt
+                            if (x < margin or x > w - margin or
+                                y < margin or y > h - margin):
+                                near_boundary = True
+                                break
+
+                        if near_boundary:
+                            # Supplement with corner points if needed
+                            corner_points = self._supplement_with_corners(approx, w, h)
+                            if corner_points is not None and len(corner_points) == 4:
+                                document_contour = corner_points
+                                break
+
+        if document_contour is not None:
+            # Extract corner points
+            if len(document_contour) == 4:
+                corners = document_contour.reshape(4, 2).astype(float)
+            else:
+                corners = document_contour
+
+            # Convert to list of tuples
+            points = [(float(x), float(y)) for x, y in corners]
+
+            # Order points properly
+            ordered = self.order_points(points)
+            points = [(float(x), float(y)) for x, y in ordered]
+
+            return points
+        else:
             return None
 
     def _supplement_with_corners(self, contour, width, height):
