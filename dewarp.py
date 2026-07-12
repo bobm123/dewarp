@@ -1841,6 +1841,16 @@ class DewarpGUI:
                 col = (0, 220, 60) if key == "top" else (255, 160, 0)
                 cv2.circle(canvas_image, (cx, cy), 6, col, -1)
                 cv2.circle(canvas_image, (cx, cy), 6, (0, 0, 0), 1)
+            elif kind == "ctip":
+                # corner tangent tip: leader line back to its anchor
+                base = book_model._corner_anchor(self.book_model, key, h[2])
+                bx, by = canvas_helper.image_to_canvas_coords(base[0],
+                                                              base[1])
+                col = (0, 220, 60) if key == "top" else (255, 160, 0)
+                cv2.line(canvas_image, (int(bx), int(by)), (cx, cy),
+                         (180, 180, 180), 1)
+                cv2.circle(canvas_image, (cx, cy), 4, col, -1)
+                cv2.circle(canvas_image, (cx, cy), 4, (0, 0, 0), 1)
             else:
                 mx, my = canvas_helper.image_to_canvas_coords(
                     *self.book_model["edges"][key]["mid"])

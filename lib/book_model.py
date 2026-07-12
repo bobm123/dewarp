@@ -46,18 +46,23 @@ def _hermite_seg(p0, p1, t0, t1, n):
     return h00 * p0 + h10 * t0 + h01 * p1 + h11 * t1
 
 
-def spline_edge_dense(a, m, h, b, n=DENSE):
+def spline_edge_dense(a, m, h, b, ta=None, tb=None, n=DENSE):
     """Edge curve from corner a to corner b through on-curve control
     point m with tangent handle h (drawn as m +/- h). Two C1-joined
-    Hermite segments; endpoint tangents follow the chords."""
+    Hermite segments. ta/tb are optional endpoint TANGENTS (curve
+    direction, left-to-right); they default to the chords. The corner
+    handles let the curve dive steeply where a page turns into the
+    gutter - a chord tangent cannot follow that."""
     a = np.asarray(a, np.float64)
     m = np.asarray(m, np.float64)
     b = np.asarray(b, np.float64)
     h = np.asarray(h, np.float64)
+    ta = (m - a) if ta is None else np.asarray(ta, np.float64)
+    tb = (b - m) if tb is None else np.asarray(tb, np.float64)
     tm = h * 3.0
     n1 = n // 2
-    s1 = _hermite_seg(a, m, m - a, tm, n1)
-    s2 = _hermite_seg(m, b, tm, b - m, n - n1 + 1)[1:]
+    s1 = _hermite_seg(a, m, ta, tm, n1)
+    s2 = _hermite_seg(m, b, tm, tb, n - n1 + 1)[1:]
     return np.vstack([s1, s2])
 
 
@@ -99,14 +104,19 @@ def fit_smooth_curve(pts, degree=4, n=DENSE):
 
 
 def fit_spline_edge(a, b, target, n_fit=200, iters=3):
-    """Least-squares fit of (mid, mid-tangent) so the edge spline tracks
-    a target dense curve; the spline is LINEAR in both unknowns."""
+    """Least-squares fit of (mid, mid-tangent, both end tangents) so the
+    edge spline tracks a target dense curve; the spline is LINEAR in
+    all four unknowns, so each coordinate is a small lstsq solve.
+    Returns (mid, mid_handle, ta, tb) with ta/tb the endpoint tangents
+    in curve direction."""
     a = np.asarray(a, np.float64)
     b = np.asarray(b, np.float64)
     s_frac = np.linspace(0.0, 1.0, n_fit)
     tgt, _ = sample_by_arclength(target, s_frac)
     u_match = s_frac.copy()
-    m_fit, tm_fit = (a + b) / 2, (b - a) / 2
+    m_fit = (a + b) / 2
+    tm_fit = (b - a) / 2
+    ta_fit = tb_fit = None
     for _ in range(iters):
         seg2 = u_match > 0.5
         u = np.where(seg2, (u_match - 0.5) * 2, u_match * 2)[:, None]
@@ -114,20 +124,25 @@ def fit_spline_edge(a, b, target, n_fit=200, iters=3):
         h10 = (u ** 3 - 2 * u ** 2 + u).ravel()
         h01 = (-2 * u ** 3 + 3 * u ** 2).ravel()
         h11 = (u ** 3 - u ** 2).ravel()
-        cm = np.where(seg2, h00 - h11, h10 + h01)
+        # seg1: h00*a + h10*ta + h01*m + h11*tm
+        # seg2: h00*m + h10*tm + h01*b + h11*tb
+        cm = np.where(seg2, h00, h01)
         ct = np.where(seg2, h10, h11)
-        const = np.where(seg2[:, None], (h01 + h11)[:, None] * b,
-                         (h00 - h10)[:, None] * a)
-        A = np.stack([cm, ct], axis=1)
+        cta = np.where(seg2, 0.0, h10)
+        ctb = np.where(seg2, h11, 0.0)
+        const = np.where(seg2[:, None], h01[:, None] * b,
+                         h00[:, None] * a)
+        A = np.stack([cm, ct, cta, ctb], axis=1)
         sol, *_ = np.linalg.lstsq(A, tgt - const, rcond=None)
-        m_fit, tm_fit = sol[0], sol[1]
-        dense = spline_edge_dense(a, m_fit, tm_fit / 3.0, b, 800)
+        m_fit, tm_fit, ta_fit, tb_fit = sol[0], sol[1], sol[2], sol[3]
+        dense = spline_edge_dense(a, m_fit, tm_fit / 3.0, b,
+                                  ta=ta_fit, tb=tb_fit, n=800)
         d2 = ((dense[None, :, :] - tgt[:, None, :]) ** 2).sum(axis=2)
         seg_len = np.sqrt(((dense[1:] - dense[:-1]) ** 2).sum(axis=1))
         cum = np.concatenate([[0.0], np.cumsum(seg_len)])
         cum /= max(cum[-1], 1e-9)
         u_match = cum[np.argmin(d2, axis=1)]
-    return m_fit, tm_fit / 3.0
+    return m_fit, tm_fit / 3.0, ta_fit, tb_fit
 
 
 # ---------------------------------------------------------------------------
@@ -137,8 +152,17 @@ def fit_spline_edge(a, b, target, n_fit=200, iters=3):
 def edge_dense(model, name, n=DENSE):
     a_name, b_name = EDGE_ANCHORS[name]
     e = model["edges"][name]
+    # corner tangent handles are stored pointing INTO the curve from
+    # each anchor (intuitive to drag); convert to curve-direction
+    # tangents: start tip points along the curve, end tip points back
+    ta = tb = None
+    if e.get("tip_a") is not None:
+        ta = 3.0 * np.asarray(e["tip_a"], np.float64)
+    if e.get("tip_b") is not None:
+        tb = -3.0 * np.asarray(e["tip_b"], np.float64)
     return spline_edge_dense(model["anchors"][a_name], e["mid"],
-                             e["handle"], model["anchors"][b_name], n=n)
+                             e["handle"], model["anchors"][b_name],
+                             ta=ta, tb=tb, n=n)
 
 
 def page_edges(model, n=DENSE):
@@ -158,8 +182,10 @@ def model_from_traces(top_pts, bot_pts):
         a = np.array(anchors[a_name])
         b = np.array(anchors[b_name])
         target = fit_smooth_curve(pts)
-        m, h = fit_spline_edge(a, b, target)
-        model["edges"][name] = {"mid": m.tolist(), "handle": h.tolist()}
+        m, h, ta, tb = fit_spline_edge(a, b, target)
+        model["edges"][name] = {"mid": m.tolist(), "handle": h.tolist(),
+                                "tip_a": (ta / 3.0).tolist(),
+                                "tip_b": (-tb / 3.0).tolist()}
     return model
 
 
@@ -188,13 +214,24 @@ def page_size_px(model):
 # ---------------------------------------------------------------------------
 
 def handles(model):
-    """Draggable handles: 4 corner anchors, per-edge mid + 2 tangent tips."""
-    out = [("anchor", k, None) for k in ("tl", "tr", "bl", "br")]
+    """Draggable handles: per-edge mid + mirrored tangent tips, a corner
+    tangent tip at each of the 4 corners, and the 4 corner anchors
+    (listed last so they are drawn on top and win hit-test ties)."""
+    out = []
     for e in ("top", "bottom"):
         out.append(("mid", e, None))
         out.append(("tip", e, 1))
         out.append(("tip", e, -1))
+        out.append(("ctip", e, "a"))
+        out.append(("ctip", e, "b"))
+    out += [("anchor", k, None) for k in ("tl", "tr", "bl", "br")]
     return out
+
+
+def _corner_anchor(model, edge, end):
+    a_name, b_name = EDGE_ANCHORS[edge]
+    return np.array(model["anchors"][a_name if end == "a" else b_name],
+                    np.float64)
 
 
 def handle_pos(model, h):
@@ -204,6 +241,13 @@ def handle_pos(model, h):
     e = model["edges"][key]
     if kind == "mid":
         return np.array(e["mid"], np.float64)
+    if kind == "ctip":
+        tip = e.get("tip_a" if sgn == "a" else "tip_b")
+        base = _corner_anchor(model, key, sgn)
+        if tip is None:
+            # default: a third of the chord toward the mid point
+            return base + (np.array(e["mid"]) - base) / 3.0
+        return base + np.array(tip, np.float64)
     return (np.array(e["mid"], np.float64)
             + sgn * np.array(e["handle"], np.float64))
 
@@ -215,6 +259,10 @@ def move_handle(model, h, pos):
         model["anchors"][key] = pos
     elif kind == "mid":
         model["edges"][key]["mid"] = pos
+    elif kind == "ctip":
+        base = _corner_anchor(model, key, sgn)
+        vec = (np.array(pos, np.float64) - base).tolist()
+        model["edges"][key]["tip_a" if sgn == "a" else "tip_b"] = vec
     else:
         m = np.array(model["edges"][key]["mid"], np.float64)
         model["edges"][key]["handle"] = (sgn * (np.array(pos) - m)).tolist()
