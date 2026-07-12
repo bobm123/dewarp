@@ -17,6 +17,7 @@ from pillow_heif import register_heif_opener  # For HEIC file support
 
 # Import our modules
 from lib import UnitConverter, ImageCanvas, CornerDetector, ScaleCalibrator
+from lib import book_model
 
 # Register HEIF opener with Pillow to enable HEIC support
 register_heif_opener()
@@ -124,6 +125,13 @@ class DewarpGUI:
 
         # Corner detector (automatic document corner detection)
         self.corner_detector = CornerDetector()
+
+        # Book Page mode (curved-page spline dewarp; see lib/book_model.py)
+        self.book_mode_var = tk.StringVar(value="Quad")
+        self.book_model = None            # outline model, image coords
+        self.book_roi = None              # (x0, y0, x1, y1) marquee
+        self._book_marquee_start = None   # image coords while dragging
+        self._book_drag = None            # handle being dragged
 
         # Layout mode tracking
         self.layout_mode = "side-by-side"  # or "tabbed"
@@ -256,6 +264,11 @@ class DewarpGUI:
 
         ttk.Button(action_overlay, text="Reset", command=self.reset_points, width=6).pack(side=tk.LEFT, padx=1, pady=3)
         ttk.Button(action_overlay, text="Auto", command=self.auto_detect_corners, width=6).pack(side=tk.LEFT, padx=1, pady=3)
+        mode_box = ttk.Combobox(action_overlay, textvariable=self.book_mode_var,
+                                values=("Quad", "Book Page"), width=9, state="readonly")
+        mode_box.pack(side=tk.LEFT, padx=(6, 1), pady=3)
+        mode_box.bind("<<ComboboxSelected>>", self.on_book_mode_changed)
+        ttk.Button(action_overlay, text="Text", command=self.book_refine_text, width=5).pack(side=tk.LEFT, padx=1, pady=3)
 
         # Zoom controls overlay (bottom center of left canvas)
         zoom_overlay = ttk.Frame(self.left_frame, relief=tk.RAISED, borderwidth=1)
@@ -400,6 +413,11 @@ class DewarpGUI:
         tab_action_overlay.place(relx=0.0, rely=0.0, x=5, y=5, anchor=tk.NW)
         ttk.Button(tab_action_overlay, text="Reset", command=self.reset_points, width=6).pack(side=tk.LEFT, padx=1, pady=3)
         ttk.Button(tab_action_overlay, text="Auto", command=self.auto_detect_corners, width=6).pack(side=tk.LEFT, padx=1, pady=3)
+        tab_mode_box = ttk.Combobox(tab_action_overlay, textvariable=self.book_mode_var,
+                                    values=("Quad", "Book Page"), width=9, state="readonly")
+        tab_mode_box.pack(side=tk.LEFT, padx=(6, 1), pady=3)
+        tab_mode_box.bind("<<ComboboxSelected>>", self.on_book_mode_changed)
+        ttk.Button(tab_action_overlay, text="Text", command=self.book_refine_text, width=5).pack(side=tk.LEFT, padx=1, pady=3)
 
         tab_zoom_overlay = ttk.Frame(self.tab_left_frame, relief=tk.RAISED, borderwidth=1)
         tab_zoom_overlay.place(relx=0.5, rely=1.0, x=0, y=-5, anchor=tk.S)
@@ -1392,6 +1410,10 @@ class DewarpGUI:
                     # Inner filled circle (cyan)
                     cv3.circle(canvas_image, pt_x, pt_y, 3, color=(0, 255, 255), fill=True)
 
+            if self.in_book_mode():
+                self._draw_book_overlay(canvas_image, self.left_canvas)
+                return
+
             # Draw lines connecting points
             # If we have 4 points, reorder them to form a proper quadrilateral
             if len(self.points) == 4:
@@ -1456,6 +1478,10 @@ class DewarpGUI:
                     cv3.circle(canvas_image, pt_x, pt_y, 5, color=(0, 255, 255), t=1)
                     # Inner filled circle (cyan)
                     cv3.circle(canvas_image, pt_x, pt_y, 3, color=(0, 255, 255), fill=True)
+
+            if self.in_book_mode():
+                self._draw_book_overlay(canvas_image, self.tab_left_canvas)
+                return
 
             # Draw lines connecting points
             # If we have 4 points, reorder them to form a proper quadrilateral
@@ -1594,6 +1620,11 @@ class DewarpGUI:
                     self.root.after(10, self.finish_scale_calibration)
             return
 
+        # Book Page mode has its own interaction model
+        if self.in_book_mode():
+            self.on_book_click(event, canvas_helper, canvas_widget)
+            return
+
         # Check if clicking on existing point
         point_idx = self.get_point_at_position(event.x, event.y)
 
@@ -1637,6 +1668,11 @@ class DewarpGUI:
         # Use appropriate canvas based on layout mode
         canvas_helper = self.left_canvas if self.layout_mode == "side-by-side" else self.tab_left_canvas
 
+        if self.in_book_mode() and (self._book_drag is not None
+                                    or self._book_marquee_start is not None):
+            self.on_book_drag(event, canvas_helper)
+            return
+
         if self.dragging_point is not None:
             # Update point position - convert canvas coordinates to image coordinates
             x, y = canvas_helper.canvas_to_image_coords(event.x, event.y)
@@ -1667,6 +1703,11 @@ class DewarpGUI:
         canvas_helper = self.left_canvas if self.layout_mode == "side-by-side" else self.tab_left_canvas
         canvas_widget = self.canvas if self.layout_mode == "side-by-side" else self.tab_canvas
 
+        if self.in_book_mode() and (self._book_drag is not None
+                                    or self._book_marquee_start is not None):
+            self.on_book_release(event, canvas_helper, canvas_widget)
+            return
+
         if self.dragging_point is not None:
             self.dragging_point = None
             self.drag_start = None
@@ -1682,9 +1723,250 @@ class DewarpGUI:
             canvas_helper.end_pan()
             canvas_widget.config(cursor="cross")
 
+    # ------------------------------------------------------------------
+    # Book Page mode (curved-page spline dewarp)
+    # ------------------------------------------------------------------
+
+    def in_book_mode(self):
+        return self.book_mode_var.get() == "Book Page"
+
+    def on_book_mode_changed(self, event=None):
+        self._book_drag = None
+        self._book_marquee_start = None
+        if self.in_book_mode():
+            self.status_label.config(
+                text="Book Page mode: left-drag a box around ONE page, "
+                     "then press Auto to detect. Right-drag pans.")
+        else:
+            self.status_label.config(text="Quad mode")
+        self.display_on_canvas()
+        self.display_on_tab_canvas()
+
+    def _book_hit(self, ex, ey, threshold=12):
+        """Handle under the cursor, or None."""
+        if self.book_model is None:
+            return None
+        helper = (self.left_canvas if self.layout_mode == "side-by-side"
+                  else self.tab_left_canvas)
+        best, best_d = None, threshold
+        for h in book_model.handles(self.book_model):
+            px, py = book_model.handle_pos(self.book_model, h)
+            cx, cy = helper.image_to_canvas_coords(px, py)
+            d = ((cx - ex) ** 2 + (cy - ey) ** 2) ** 0.5
+            if d < best_d:
+                best, best_d = h, d
+        return best
+
+    def on_book_click(self, event, canvas_helper, canvas_widget):
+        h = self._book_hit(event.x, event.y)
+        if h is not None:
+            self._book_drag = h
+            canvas_widget.config(cursor="hand2")
+        elif self.book_model is None:
+            # start the region-of-interest marquee
+            x, y = canvas_helper.canvas_to_image_coords(event.x, event.y)
+            self._book_marquee_start = (x, y)
+            self.book_roi = None
+        else:
+            canvas_helper.start_pan(event.x, event.y)
+            canvas_widget.config(cursor="fleur")
+
+    def on_book_drag(self, event, canvas_helper):
+        if self._book_drag is not None:
+            x, y = canvas_helper.canvas_to_image_coords(event.x, event.y)
+            book_model.move_handle(self.book_model, self._book_drag, (x, y))
+            self.display_on_canvas()
+            self.display_on_tab_canvas()
+        elif self._book_marquee_start is not None:
+            x, y = canvas_helper.canvas_to_image_coords(event.x, event.y)
+            x0, y0 = self._book_marquee_start
+            self.book_roi = (x0, y0, x, y)
+            self.display_on_canvas()
+            self.display_on_tab_canvas()
+
+    def on_book_release(self, event, canvas_helper, canvas_widget):
+        if self._book_drag is not None:
+            self._book_drag = None
+            canvas_widget.config(cursor="cross")
+            # live preview on release
+            self.apply_book_transform(preview=True)
+        elif self._book_marquee_start is not None:
+            self._book_marquee_start = None
+            if self.book_roi is not None:
+                x0, y0, x1, y1 = self.book_roi
+                if abs(x1 - x0) < 20 or abs(y1 - y0) < 20:
+                    self.book_roi = None
+                    self.status_label.config(
+                        text="Selection too small - drag a box around one page")
+                else:
+                    self.status_label.config(
+                        text="Selection set - press Auto to detect the page")
+            self.display_on_canvas()
+            self.display_on_tab_canvas()
+
+    def _draw_book_overlay(self, canvas_image, canvas_helper):
+        """Overlay for Book Page mode: ROI box, edge splines, handles."""
+        def to_canvas(pts):
+            return np.array([canvas_helper.image_to_canvas_coords(p[0], p[1])
+                             for p in pts], np.int32)
+
+        if self.book_roi is not None:
+            x0, y0, x1, y1 = self.book_roi
+            p0 = canvas_helper.image_to_canvas_coords(min(x0, x1), min(y0, y1))
+            p1 = canvas_helper.image_to_canvas_coords(max(x0, x1), max(y0, y1))
+            cv2.rectangle(canvas_image, (int(p0[0]), int(p0[1])),
+                          (int(p1[0]), int(p1[1])), (255, 255, 0), 1)
+
+        if self.book_model is None:
+            return
+        top, bot = book_model.page_edges(self.book_model, 150)
+        for dense, col in ((top, (0, 220, 60)), (bot, (255, 160, 0))):
+            cv2.polylines(canvas_image, [to_canvas(dense)], False, col, 2)
+        anchors = self.book_model["anchors"]
+        for k1, k2 in (("tl", "bl"), ("tr", "br")):
+            cv2.polylines(canvas_image,
+                          [to_canvas([anchors[k1], anchors[k2]])],
+                          False, (200, 200, 200), 1)
+        for h in book_model.handles(self.book_model):
+            px, py = book_model.handle_pos(self.book_model, h)
+            cx, cy = canvas_helper.image_to_canvas_coords(px, py)
+            cx, cy = int(cx), int(cy)
+            kind, key = h[0], h[1]
+            if kind == "anchor":
+                cv2.rectangle(canvas_image, (cx - 5, cy - 5),
+                              (cx + 5, cy + 5), (255, 255, 255), -1)
+                cv2.rectangle(canvas_image, (cx - 5, cy - 5),
+                              (cx + 5, cy + 5), (0, 0, 0), 1)
+            elif kind == "mid":
+                col = (0, 220, 60) if key == "top" else (255, 160, 0)
+                cv2.circle(canvas_image, (cx, cy), 6, col, -1)
+                cv2.circle(canvas_image, (cx, cy), 6, (0, 0, 0), 1)
+            else:
+                mx, my = canvas_helper.image_to_canvas_coords(
+                    *self.book_model["edges"][key]["mid"])
+                cv2.line(canvas_image, (int(mx), int(my)), (cx, cy),
+                         (180, 180, 180), 1)
+                cv2.circle(canvas_image, (cx, cy), 4, (255, 255, 255), -1)
+                cv2.circle(canvas_image, (cx, cy), 4, (0, 0, 0), 1)
+
+    def book_detect_page(self):
+        if self.original_image is None:
+            self.status_label.config(text="Please load an image first")
+            return
+        gray = cv2.cvtColor(self.original_image, cv2.COLOR_RGB2GRAY)
+        try:
+            self.book_model = book_model.detect_page(gray, roi=self.book_roi)
+            self.status_label.config(
+                text="Page detected - drag handles to adjust, press Text "
+                     "to refine from the text lines, Apply for full size")
+        except Exception as ex:
+            # place a rough outline so the user can adjust manually
+            if self.book_roi is not None:
+                x0, y0, x1, y1 = self.book_roi
+                x0, x1 = min(x0, x1), max(x0, x1)
+                y0, y1 = min(y0, y1), max(y0, y1)
+            else:
+                h, w = gray.shape[:2]
+                x0, y0, x1, y1 = w * 0.1, h * 0.1, w * 0.9, h * 0.9
+            n = book_model.N_PTS
+            top = [[x0 + (x1 - x0) * i / (n - 1), y0 + 0.05 * (y1 - y0)]
+                   for i in range(n)]
+            bot = [[x0 + (x1 - x0) * i / (n - 1), y1 - 0.05 * (y1 - y0)]
+                   for i in range(n)]
+            self.book_model = book_model.model_from_traces(top, bot)
+            self.status_label.config(
+                text="Detection failed (%s); rough outline placed - "
+                     "adjust the handles" % ex)
+        logging.info("Book page detect: roi=%s" % (self.book_roi,))
+        self.book_dimensions_from_model()
+        self.transform_btn.config(state=tk.NORMAL)
+        self.tab_transform_btn.config(state=tk.NORMAL)
+        self.display_on_canvas()
+        self.display_on_tab_canvas()
+        self.apply_book_transform(preview=True)
+
+    def book_refine_text(self):
+        if not self.in_book_mode():
+            self.status_label.config(
+                text="Switch the mode selector to Book Page first")
+            return
+        if self.book_model is None or self.original_image is None:
+            self.status_label.config(
+                text="Detect (or outline) a page first, then refine")
+            return
+        gray = cv2.cvtColor(self.original_image, cv2.COLOR_RGB2GRAY)
+        self.status_label.config(text="Refining outline from text lines...")
+        self.root.update_idletasks()
+        try:
+            model, refined = book_model.refine_with_text(gray,
+                                                         self.book_model)
+        except Exception as ex:
+            self.status_label.config(text="Text refinement failed: %s" % ex)
+            return
+        if refined:
+            self.book_model = model
+            self.status_label.config(
+                text="Outline refined from text lines")
+        else:
+            self.status_label.config(
+                text="Not enough text lines found; outline unchanged")
+        self.display_on_canvas()
+        self.display_on_tab_canvas()
+        self.apply_book_transform(preview=True)
+
+    def book_dimensions_from_model(self):
+        if self.book_model is None or self.dimensions_manually_set:
+            return
+        w_px, h_px = book_model.page_size_px(self.book_model)
+        w_u = self.pixels_to_units(w_px, dpi=self.input_dpi)
+        h_u = self.pixels_to_units(h_px, dpi=self.input_dpi)
+        fmt = "%.0f" if self.units.get() == "pixels" else "%.1f"
+        self._updating_dimensions = True
+        self.width_var.set(fmt % w_u)
+        self.height_var.set(fmt % h_u)
+        self._updating_dimensions = False
+
+    def apply_book_transform(self, preview=False):
+        if self.book_model is None or self.original_image is None:
+            self.status_label.config(
+                text="Book Page mode: no page outline yet - press Auto")
+            return
+        try:
+            if preview:
+                out = book_model.dewarp_page(self.original_image,
+                                             self.book_model, out_h=700,
+                                             interp=cv2.INTER_LINEAR)
+            else:
+                try:
+                    w_units = float(self.width_var.get())
+                    h_units = float(self.height_var.get())
+                except ValueError:
+                    self.status_label.config(text="Invalid dimensions")
+                    return
+                out_w = max(2, int(round(self.units_to_pixels(w_units))))
+                out_h = max(2, int(round(self.units_to_pixels(h_units))))
+                out = book_model.dewarp_page(self.original_image,
+                                             self.book_model,
+                                             out_w=out_w, out_h=out_h)
+                logging.info("Book dewarp applied: %dx%d px"
+                             % (out_w, out_h))
+            self.transformed_image = out
+            self.display_result()
+            self.file_menu.entryconfig("Save Result...", state=tk.NORMAL)
+            if not preview:
+                self.status_label.config(
+                    text="Book page dewarped at %dx%d px"
+                         % (out.shape[1], out.shape[0]))
+        except Exception as ex:
+            self.status_label.config(text="Dewarp failed: %s" % ex)
+
     def reset_points(self):
         self.points = []
         self.transformed_image = None
+        self.book_model = None
+        self.book_roi = None
+        self._book_marquee_start = None
+        self._book_drag = None
         self.transform_btn.config(state=tk.DISABLED)
         self.file_menu.entryconfig("Save Result...", state=tk.DISABLED)
         self.result_canvas.delete("all")
@@ -1704,6 +1986,10 @@ class DewarpGUI:
         """Automatically detect document corners using edge and contour detection"""
         if self.image is None:
             self.status_label.config(text="Please load an image first")
+            return
+
+        if self.in_book_mode():
+            self.book_detect_page()
             return
 
         # Use CornerDetector to find corners
@@ -1813,6 +2099,10 @@ class DewarpGUI:
         self._updating_dimensions = False
 
     def apply_transform(self):
+        if self.in_book_mode():
+            self.apply_book_transform(preview=False)
+            return
+
         if len(self.points) != 4:
             self.status_label.config(text="Please select exactly 4 points")
             return
@@ -2175,6 +2465,8 @@ def main():
                         help='Enable crop mode (crop to selected points instead of transforming entire image)')
     parser.add_argument('--auto-detect', action='store_true',
                         help='Enable automatic corner detection when loading images')
+    parser.add_argument('--book', action='store_true',
+                        help='Start in Book Page mode (curved-page spline dewarp)')
     parser.add_argument('--log', action='store_true',
                         help='Enable logging of user actions to dewarp.log')
     args = parser.parse_args()
@@ -2194,6 +2486,10 @@ def main():
 
     root = tk.Tk()
     app = DewarpGUI(root, dpi=args.dpi, units=args.units, crop=args.crop, auto_detect=args.auto_detect)
+
+    if args.book:
+        app.book_mode_var.set("Book Page")
+        app.on_book_mode_changed()
 
     # Load image if provided via command line
     if args.image:

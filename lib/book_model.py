@@ -1,0 +1,474 @@
+"""Book page spline model - dewarp a single curved book page.
+
+Vendored (single-page subset) from the BookScan project's book_dewarp.py.
+
+Physical model: a page is a rectangular sheet bent into a generalized
+cylinder. Its side edges stay STRAIGHT lines; the top and bottom edges
+become curves of EQUAL physical length. Each curved edge is a spline
+with one on-curve control point and a mirrored tangent handle.
+
+Dewarp is two-stage:
+1. PERSPECTIVE: the corner quad (straight side edges) defines a
+   homography to an upright rectangle, removing camera obliquity.
+2. CYLINDER: in the rectified frame both edge curves are
+   re-parameterized by fractional arc length; straight rulings are
+   interpolated between them and output columns are placed at equal
+   arc-length steps, undoing the squeeze where the page curves away.
+
+Detection: silhouette (brightest blob in the ROI) for the initial
+outline; optional text-line refinement bends the model so its isolines
+match the printed lines (for a ruled surface, edge-curve error shifts
+isolines affinely in the page fraction t, so an affine-in-t solve on a
+trial dewarp, extrapolated to t=0/t=1, IS the edge correction).
+
+All functions take/return image coordinates of the FULL image; pass
+roi=(x0, y0, x1, y1) to restrict detection.
+"""
+
+import cv2
+import numpy as np
+
+DENSE = 2000          # samples for arc-length tables
+N_PTS = 7             # control points per traced edge
+EDGE_ANCHORS = {"top": ("tl", "tr"), "bottom": ("bl", "br")}
+
+
+# ---------------------------------------------------------------------------
+# Curve utilities
+# ---------------------------------------------------------------------------
+
+def _hermite_seg(p0, p1, t0, t1, n):
+    u = np.linspace(0, 1, n)[:, None]
+    h00 = 2 * u ** 3 - 3 * u ** 2 + 1
+    h10 = u ** 3 - 2 * u ** 2 + u
+    h01 = -2 * u ** 3 + 3 * u ** 2
+    h11 = u ** 3 - u ** 2
+    return h00 * p0 + h10 * t0 + h01 * p1 + h11 * t1
+
+
+def spline_edge_dense(a, m, h, b, n=DENSE):
+    """Edge curve from corner a to corner b through on-curve control
+    point m with tangent handle h (drawn as m +/- h). Two C1-joined
+    Hermite segments; endpoint tangents follow the chords."""
+    a = np.asarray(a, np.float64)
+    m = np.asarray(m, np.float64)
+    b = np.asarray(b, np.float64)
+    h = np.asarray(h, np.float64)
+    tm = h * 3.0
+    n1 = n // 2
+    s1 = _hermite_seg(a, m, m - a, tm, n1)
+    s2 = _hermite_seg(m, b, tm, b - m, n - n1 + 1)[1:]
+    return np.vstack([s1, s2])
+
+
+def sample_by_arclength(dense, s):
+    seg = np.sqrt(((dense[1:] - dense[:-1]) ** 2).sum(axis=1))
+    cum = np.concatenate([[0.0], np.cumsum(seg)])
+    total = cum[-1]
+    if total == 0:
+        return np.repeat(dense[:1], len(s), axis=0), 0.0
+    cum /= total
+    x = np.interp(s, cum, dense[:, 0])
+    y = np.interp(s, cum, dense[:, 1])
+    return np.stack([x, y], axis=1), total
+
+
+def fit_smooth_curve(pts, degree=4, n=DENSE):
+    """Smooth polynomial through noisy trace points, endpoints exact."""
+    pts = np.asarray(pts, dtype=np.float64)
+    if len(pts) < 2:
+        raise ValueError("curve needs at least 2 points")
+    if len(pts) == 2:
+        u = np.linspace(0, 1, n)[:, None]
+        return pts[0] * (1 - u) + pts[1] * u
+    chord = np.sqrt(((pts[1:] - pts[:-1]) ** 2).sum(axis=1))
+    u = np.concatenate([[0.0], np.cumsum(chord)])
+    if u[-1] == 0:
+        raise ValueError("degenerate curve")
+    u /= u[-1]
+    deg = int(min(degree, len(pts) - 1))
+    ud = np.linspace(0, 1, n)
+    dense = np.empty((n, 2))
+    for k in range(2):
+        coef = np.polyfit(u, pts[:, k], deg)
+        dense[:, k] = np.polyval(coef, ud)
+        r0 = pts[0, k] - dense[0, k]
+        r1 = pts[-1, k] - dense[-1, k]
+        dense[:, k] += r0 * (1 - ud) + r1 * ud
+    return dense
+
+
+def fit_spline_edge(a, b, target, n_fit=200, iters=3):
+    """Least-squares fit of (mid, mid-tangent) so the edge spline tracks
+    a target dense curve; the spline is LINEAR in both unknowns."""
+    a = np.asarray(a, np.float64)
+    b = np.asarray(b, np.float64)
+    s_frac = np.linspace(0.0, 1.0, n_fit)
+    tgt, _ = sample_by_arclength(target, s_frac)
+    u_match = s_frac.copy()
+    m_fit, tm_fit = (a + b) / 2, (b - a) / 2
+    for _ in range(iters):
+        seg2 = u_match > 0.5
+        u = np.where(seg2, (u_match - 0.5) * 2, u_match * 2)[:, None]
+        h00 = (2 * u ** 3 - 3 * u ** 2 + 1).ravel()
+        h10 = (u ** 3 - 2 * u ** 2 + u).ravel()
+        h01 = (-2 * u ** 3 + 3 * u ** 2).ravel()
+        h11 = (u ** 3 - u ** 2).ravel()
+        cm = np.where(seg2, h00 - h11, h10 + h01)
+        ct = np.where(seg2, h10, h11)
+        const = np.where(seg2[:, None], (h01 + h11)[:, None] * b,
+                         (h00 - h10)[:, None] * a)
+        A = np.stack([cm, ct], axis=1)
+        sol, *_ = np.linalg.lstsq(A, tgt - const, rcond=None)
+        m_fit, tm_fit = sol[0], sol[1]
+        dense = spline_edge_dense(a, m_fit, tm_fit / 3.0, b, 800)
+        d2 = ((dense[None, :, :] - tgt[:, None, :]) ** 2).sum(axis=2)
+        seg_len = np.sqrt(((dense[1:] - dense[:-1]) ** 2).sum(axis=1))
+        cum = np.concatenate([[0.0], np.cumsum(seg_len)])
+        cum /= max(cum[-1], 1e-9)
+        u_match = cum[np.argmin(d2, axis=1)]
+    return m_fit, tm_fit / 3.0
+
+
+# ---------------------------------------------------------------------------
+# Model: 4 anchors + 2 edge splines
+# ---------------------------------------------------------------------------
+
+def edge_dense(model, name, n=DENSE):
+    a_name, b_name = EDGE_ANCHORS[name]
+    e = model["edges"][name]
+    return spline_edge_dense(model["anchors"][a_name], e["mid"],
+                             e["handle"], model["anchors"][b_name], n=n)
+
+
+def page_edges(model, n=DENSE):
+    """(top_dense, bottom_dense), both left-to-right."""
+    return edge_dense(model, "top", n), edge_dense(model, "bottom", n)
+
+
+def model_from_traces(top_pts, bot_pts):
+    """Build the model from traced edge point lists (left-to-right)."""
+    top_pts = np.asarray(top_pts, np.float64)
+    bot_pts = np.asarray(bot_pts, np.float64)
+    anchors = {"tl": top_pts[0].tolist(), "tr": top_pts[-1].tolist(),
+               "bl": bot_pts[0].tolist(), "br": bot_pts[-1].tolist()}
+    model = {"anchors": anchors, "edges": {}}
+    for name, pts in (("top", top_pts), ("bottom", bot_pts)):
+        a_name, b_name = EDGE_ANCHORS[name]
+        a = np.array(anchors[a_name])
+        b = np.array(anchors[b_name])
+        target = fit_smooth_curve(pts)
+        m, h = fit_spline_edge(a, b, target)
+        model["edges"][name] = {"mid": m.tolist(), "handle": h.tolist()}
+    return model
+
+
+def default_model(w, h):
+    """Fallback outline covering the middle of a w x h region."""
+    top = [[w * (0.1 + 0.8 * i / (N_PTS - 1)), h * 0.15]
+           for i in range(N_PTS)]
+    bot = [[w * (0.1 + 0.8 * i / (N_PTS - 1)), h * 0.85]
+           for i in range(N_PTS)]
+    return model_from_traces(top, bot)
+
+
+def page_size_px(model):
+    """Physical page size estimate in source pixels (width, height)."""
+    top, bot = page_edges(model)
+    _, len_top = sample_by_arclength(top, np.array([0.0]))
+    _, len_bot = sample_by_arclength(bot, np.array([0.0]))
+    w = 0.5 * (len_top + len_bot)
+    h = 0.5 * (np.linalg.norm(top[0] - bot[0])
+               + np.linalg.norm(top[-1] - bot[-1]))
+    return float(w), float(h)
+
+
+# ---------------------------------------------------------------------------
+# GUI handle support
+# ---------------------------------------------------------------------------
+
+def handles(model):
+    """Draggable handles: 4 corner anchors, per-edge mid + 2 tangent tips."""
+    out = [("anchor", k, None) for k in ("tl", "tr", "bl", "br")]
+    for e in ("top", "bottom"):
+        out.append(("mid", e, None))
+        out.append(("tip", e, 1))
+        out.append(("tip", e, -1))
+    return out
+
+
+def handle_pos(model, h):
+    kind, key, sgn = h
+    if kind == "anchor":
+        return np.array(model["anchors"][key], np.float64)
+    e = model["edges"][key]
+    if kind == "mid":
+        return np.array(e["mid"], np.float64)
+    return (np.array(e["mid"], np.float64)
+            + sgn * np.array(e["handle"], np.float64))
+
+
+def move_handle(model, h, pos):
+    kind, key, sgn = h
+    pos = [float(pos[0]), float(pos[1])]
+    if kind == "anchor":
+        model["anchors"][key] = pos
+    elif kind == "mid":
+        model["edges"][key]["mid"] = pos
+    else:
+        m = np.array(model["edges"][key]["mid"], np.float64)
+        model["edges"][key]["handle"] = (sgn * (np.array(pos) - m)).tolist()
+
+
+# ---------------------------------------------------------------------------
+# Silhouette detection (single page inside an optional ROI)
+# ---------------------------------------------------------------------------
+
+def _segment_page(gray):
+    blur = cv2.GaussianBlur(gray, (0, 0), 3)
+    _, mask = cv2.threshold(blur, 0, 255,
+                            cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if gray[mask > 0].mean() < gray[mask == 0].mean():
+        mask = 255 - mask
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
+    return mask
+
+
+def _trace_edge(mask, x_from, x_to, which, n=41):
+    h, w = mask.shape
+    xs = np.linspace(x_from, x_to, n).round().astype(int)
+    out = []
+    for x in xs:
+        col = np.where(mask[:, int(np.clip(x, 0, w - 1))] > 0)[0]
+        if len(col) == 0:
+            continue
+        y = col.min() if which == "top" else col.max()
+        out.append((float(x), float(y)))
+    return out
+
+
+def _median_filter_edge(pts, k=5):
+    pts = np.asarray(pts, dtype=np.float64)
+    if len(pts) < k:
+        return pts
+    ys = pts[:, 1].copy()
+    r = k // 2
+    med = ys.copy()
+    for i in range(len(ys)):
+        a, b = max(0, i - r), min(len(ys), i + r + 1)
+        med[i] = np.median(ys[a:b])
+    pts[:, 1] = med
+    return pts
+
+
+def _decimate(pts, n):
+    pts = np.asarray(pts, dtype=np.float64)
+    if len(pts) <= n:
+        return pts
+    idx = np.linspace(0, len(pts) - 1, n).round().astype(int)
+    return pts[idx]
+
+
+def detect_page(gray, roi=None):
+    """Detect a single page outline in gray (full image). roi is
+    (x0, y0, x1, y1) in image coords or None for the whole frame.
+    Returns the model in FULL-image coordinates. Raises RuntimeError."""
+    H, W = gray.shape[:2]
+    if roi is not None:
+        x0, y0, x1, y1 = [int(round(v)) for v in roi]
+        x0, x1 = max(0, min(x0, x1)), min(W, max(x0, x1))
+        y0, y1 = max(0, min(y0, y1)), min(H, max(y0, y1))
+        if x1 - x0 < 20 or y1 - y0 < 20:
+            raise RuntimeError("selection too small")
+        sub = gray[y0:y1, x0:x1]
+    else:
+        x0 = y0 = 0
+        sub = gray
+
+    det_max = 1200
+    scale = min(1.0, det_max / max(sub.shape))
+    small = cv2.resize(sub, None, fx=scale, fy=scale,
+                       interpolation=cv2.INTER_AREA) if scale < 1.0 else sub
+
+    mask = _segment_page(small)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
+                                   cv2.CHAIN_APPROX_NONE)
+    if not contours:
+        raise RuntimeError("could not segment the page from the background")
+    contour = max(contours, key=cv2.contourArea)
+    if cv2.contourArea(contour) < 0.05 * small.size:
+        raise RuntimeError("no page-sized bright region in the selection")
+    clean = np.zeros_like(mask)
+    cv2.drawContours(clean, [contour], -1, 255, -1)
+
+    pts = contour.reshape(-1, 2).astype(np.float64)
+    tl = pts[np.argmin(pts[:, 0] + pts[:, 1])]
+    tr = pts[np.argmax(pts[:, 0] - pts[:, 1])]
+    bl = pts[np.argmin(pts[:, 0] - pts[:, 1])]
+    br = pts[np.argmax(pts[:, 0] + pts[:, 1])]
+
+    def edge(c_from, c_to, which):
+        trc = _trace_edge(clean, c_from[0], c_to[0], which, n=41)
+        if len(trc) < 4:
+            raise RuntimeError("failed to trace the page %s edge" % which)
+        trc = _median_filter_edge(trc, k=5)
+        trc = _decimate(trc, N_PTS)
+        trc[0], trc[-1] = c_from, c_to
+        return trc
+
+    top = edge(tl, tr, "top")
+    bot = edge(bl, br, "bottom")
+    inv = 1.0 / scale
+    off = np.array([x0, y0], np.float64)
+    top = top * inv + off
+    bot = bot * inv + off
+    return model_from_traces(top, bot)
+
+
+# ---------------------------------------------------------------------------
+# Dewarp
+# ---------------------------------------------------------------------------
+
+def _h_apply(M, pts):
+    ph = np.concatenate([pts, np.ones(pts.shape[:-1] + (1,))], axis=-1)
+    q = ph @ M.T
+    return q[..., :2] / q[..., 2:3]
+
+
+def _geometry(top, bot, out_w=None, out_h=None):
+    """Homography + rectified equal-arc-length column samples.
+    Returns (Hinv, top_s, bot_s, out_w, out_h)."""
+    A, B = top[0], top[-1]
+    C, D = bot[0], bot[-1]
+    W0 = 0.5 * (np.linalg.norm(B - A) + np.linalg.norm(D - C))
+    H0 = 0.5 * (np.linalg.norm(C - A) + np.linalg.norm(D - B))
+    srcq = np.float32([A, B, C, D])
+    dstq = np.float32([[0, 0], [W0, 0], [0, H0], [W0, H0]])
+    Hm = cv2.getPerspectiveTransform(srcq, dstq).astype(np.float64)
+    Hinv = np.linalg.inv(Hm)
+    top_r = _h_apply(Hm, top)
+    bot_r = _h_apply(Hm, bot)
+    _, len_top = sample_by_arclength(top_r, np.array([0.0]))
+    _, len_bot = sample_by_arclength(bot_r, np.array([0.0]))
+    width_px = 0.5 * (len_top + len_bot)
+    if out_h is None:
+        out_h = int(round(H0))
+    if out_w is None:
+        out_w = max(2, int(round(out_h * width_px / H0)))
+    s = np.linspace(0.0, 1.0, out_w)
+    top_s, _ = sample_by_arclength(top_r, s)
+    bot_s, _ = sample_by_arclength(bot_r, s)
+    return Hinv, top_s, bot_s, out_w, out_h
+
+
+def dewarp_page(image, model, out_w=None, out_h=None,
+                interp=cv2.INTER_CUBIC):
+    """Flatten the page to an out_w x out_h image (either may be None:
+    missing dimensions come from the page's natural size/aspect)."""
+    top, bot = page_edges(model)
+    Hinv, top_s, bot_s, out_w, out_h = _geometry(top, bot, out_w, out_h)
+    t = np.linspace(0.0, 1.0, out_h)[:, None, None]
+    grid = _h_apply(Hinv, (1.0 - t) * top_s[None] + t * bot_s[None])
+    return cv2.remap(image, grid[..., 0].astype(np.float32),
+                     grid[..., 1].astype(np.float32), interp,
+                     borderMode=cv2.BORDER_REPLICATE)
+
+
+# ---------------------------------------------------------------------------
+# Text-line refinement of the model
+# ---------------------------------------------------------------------------
+
+def _detect_text_lines(gray):
+    H, W = gray.shape
+    bw = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C,
+                               cv2.THRESH_BINARY_INV, 35, 15)
+    k = cv2.getStructuringElement(cv2.MORPH_RECT, (max(15, W // 20), 3))
+    ln = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, k)
+    ln = cv2.morphologyEx(ln, cv2.MORPH_OPEN,
+                          cv2.getStructuringElement(cv2.MORPH_RECT, (25, 3)))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(ln)
+    lines = []
+    for i in range(1, n):
+        x0, y0, w, h, area = stats[i]
+        if w < W * 0.18 or h > H * 0.06 or h < 5:
+            continue
+        ys, xs = np.where(lab == i)
+        order = np.argsort(xs)
+        xs, ys = xs[order], ys[order]
+        ux, idx = np.unique(xs, return_index=True)
+        ym = (np.add.reduceat(ys.astype(np.float64), idx)
+              / np.diff(np.append(idx, len(ys))))
+        if len(ux) < 40:
+            continue
+        deg = 3 if (ux[-1] - ux[0]) > W * 0.4 else 2
+        c = np.polyfit(ux, ym, deg)
+        yy = np.polyval(c, ux)
+        step = max(1, len(ux) // 50)
+        lines.append((ux[::step], yy[::step]))
+    return lines
+
+
+def _solve_line_disparity(lines, xdeg, ydeg):
+    rows = []
+    for li, (xs, ys) in enumerate(lines):
+        for xx, yy in zip(xs, ys):
+            rows.append((xx, yy, li))
+    arr = np.array(rows)
+    xs_raw, y, li = arr[:, 0], arr[:, 1], arr[:, 2].astype(int)
+    xlo, xhi = xs_raw.min(), xs_raw.max()
+    ylo, yhi = y.min(), y.max()
+    x = (xs_raw - xlo) / max(1.0, xhi - xlo)
+    yn = (y - ylo) / max(1.0, yhi - ylo)
+    basis = [(i, j) for i in range(1, xdeg + 1) for j in range(ydeg + 1)]
+    A = np.stack([x ** i * yn ** j for i, j in basis], axis=1)
+    B = np.zeros((len(arr), len(lines)))
+    B[np.arange(len(arr)), li] = 1
+    sol, *_ = np.linalg.lstsq(np.hstack([A, B]), y, rcond=None)
+    return {"basis": basis, "coef": sol[:len(basis)],
+            "xlo": float(xlo), "xhi": float(xhi),
+            "ylo": float(ylo), "yhi": float(yhi)}
+
+
+def _eval_disparity(sol, xs, y):
+    xn = (np.clip(xs, sol["xlo"], sol["xhi"]) - sol["xlo"]) \
+        / max(1.0, sol["xhi"] - sol["xlo"])
+    yn = (y - sol["ylo"]) / max(1.0, sol["yhi"] - sol["ylo"])
+    D = np.zeros_like(xn, dtype=np.float64)
+    for c_, (i, j) in zip(sol["coef"], sol["basis"]):
+        D += c_ * xn ** i * yn ** j
+    return D
+
+
+def refine_with_text(gray, model, iters=2, work_h=1100):
+    """Correct the model so its isolines match the page's text lines.
+    Returns (model, refined_flag). Needs >=5 detectable lines."""
+    refined = False
+    for _ in range(iters):
+        top, bot = page_edges(model)
+        Hinv, top_s, bot_s, out_w, out_h = _geometry(top, bot,
+                                                     out_h=work_h)
+        t = np.linspace(0.0, 1.0, out_h)[:, None, None]
+        grid = _h_apply(Hinv, (1.0 - t) * top_s[None] + t * bot_s[None])
+        flat = cv2.remap(gray, grid[..., 0].astype(np.float32),
+                         grid[..., 1].astype(np.float32),
+                         cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        lines = _detect_text_lines(flat)
+        if len(lines) < 5:
+            break
+        sol = _solve_line_disparity(lines, xdeg=4, ydeg=1)
+        xs = np.linspace(0, out_w - 1, N_PTS)
+        d_top = _eval_disparity(sol, xs, np.full(N_PTS, 0.0))
+        d_bot = _eval_disparity(sol, xs, np.full(N_PTS, out_h - 1.0))
+        xc = np.array([out_w / 2.0])
+        d_top -= _eval_disparity(sol, xc, np.array([0.0]))[0]
+        d_bot -= _eval_disparity(sol, xc, np.array([out_h - 1.0]))[0]
+        idx = xs.round().astype(int)
+        tt = (d_top / (out_h - 1.0))[:, None]
+        bb = ((out_h - 1.0 + d_bot) / (out_h - 1.0))[:, None]
+        top_new = _h_apply(Hinv, (1.0 - tt) * top_s[idx] + tt * bot_s[idx])
+        bot_new = _h_apply(Hinv, (1.0 - bb) * top_s[idx] + bb * bot_s[idx])
+        model = model_from_traces(top_new, bot_new)
+        refined = True
+    return model, refined
