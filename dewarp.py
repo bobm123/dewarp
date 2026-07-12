@@ -1810,7 +1810,9 @@ class DewarpGUI:
             return np.array([canvas_helper.image_to_canvas_coords(p[0], p[1])
                              for p in pts], np.int32)
 
-        if self.book_roi is not None:
+        # the marquee has served its purpose once an outline exists;
+        # the stored ROI is still reused if the user presses Auto again
+        if self.book_roi is not None and self.book_model is None:
             x0, y0, x1, y1 = self.book_roi
             p0 = canvas_helper.image_to_canvas_coords(min(x0, x1), min(y0, y1))
             p1 = canvas_helper.image_to_canvas_coords(max(x0, x1), max(y0, y1))
